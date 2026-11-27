@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark theme (used when system is in dark mode) -->
+    <style name="Theme.Klie" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/klie_dark_surface</item>
+        <item name="android:statusBarColor">@color/klie_dark_surface</item>
+        <item name="android:navigationBarColor">@color/klie_dark_surface</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>

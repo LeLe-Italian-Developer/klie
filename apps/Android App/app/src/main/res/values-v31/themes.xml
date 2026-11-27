@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Klie" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/klie_light_surface</item>
+        <item name="android:statusBarColor">@color/klie_light_surface</item>
+        <item name="android:navigationBarColor">@color/klie_light_surface</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowSplashScreenBackground">@color/klie_light_surface</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+    </style>
+</resources>

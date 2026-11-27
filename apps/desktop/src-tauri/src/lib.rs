@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+extern crate blas_src;
 use rand::{Rng, thread_rng};
 // use zeroize::Zeroize;
 use bip39::Mnemonic;
@@ -14,6 +16,7 @@ use std::fs;
 use std::io::{Read, BufWriter, Write};
 use std::sync::Mutex;
 use tauri::{Emitter, Manager};
+use turbovec::TurboQuantIndex;
 
 // ─── State ────────────────────────────────────────────────────────────────────
 
@@ -26,6 +29,7 @@ pub struct AppState {
     pub backup_enabled: Mutex<bool>,
     pub active_model_quant: Mutex<Option<String>>,
     pub active_context_size: Mutex<Option<String>>,
+    pub rag_index: Mutex<Option<(String, TurboQuantIndex, Vec<String>, usize)>>,
 }
 
 // ─── Security Helpers ────────────────────────────────────────────────────────
@@ -142,6 +146,7 @@ fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     let _ = conn.execute("ALTER TABLE local_characters_v2 ADD COLUMN is_world INTEGER DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE local_characters_v2 ADD COLUMN is_downloaded INTEGER DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE local_characters_v2 ADD COLUMN creator_id TEXT", []);
+    let _ = conn.execute("ALTER TABLE local_characters_v2 ADD COLUMN points INTEGER DEFAULT 0", []);
     let _ = conn.execute("
         CREATE TABLE IF NOT EXISTS character_downloads (
             id           TEXT PRIMARY KEY,
@@ -641,16 +646,18 @@ fn restore_checkpoint(id: String, app_handle: tauri::AppHandle) -> Result<(), St
                 let is_world = char_config.get("is_world").and_then(|v| v.as_i64()).unwrap_or(0);
                 let is_downloaded = char_config.get("is_downloaded").and_then(|v| v.as_i64()).unwrap_or(1);
 
+                let points = char_config.get("points").and_then(|v| v.as_i64()).unwrap_or(0);
+
                 db.execute(
                     "INSERT OR REPLACE INTO local_characters_v2 (
                         id, name, greeting, system_prompt, description, short_description, sex, is_sfw, personality, 
                         hair_color, eye_color, skin_color, clothes, body, gadgets, image_url, creator_name, downloaded_at,
-                        is_world, is_downloaded, creator_id
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                        is_world, is_downloaded, creator_id, points
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
                     params![
                         character_id, name, greeting, system_prompt, description, short_description, sex, is_sfw, personality,
                         hair_color, eye_color, skin_color, clothes, body, gadgets, image_url, creator_name, created_at,
-                        is_world, is_downloaded, creator_id
+                        is_world, is_downloaded, creator_id, points
                     ]
                 ).map_err(|e| e.to_string())?;
             }
@@ -712,10 +719,30 @@ async fn unlock_profile(profile_id: String, app_handle: tauri::AppHandle) -> Res
     })?;
     
     println!("unlock_profile: Initializing database tables...");
-    init_db(&conn).map_err(|e| {
-        eprintln!("unlock_profile: init_db failed: {}", e);
-        e.to_string()
-    })?;
+    if let Err(e) = init_db(&conn) {
+        eprintln!("unlock_profile: init_db failed: {}. Recreating database with new key...", e);
+        drop(conn);
+        let _ = fs::remove_file(&db_path);
+        
+        let conn = Connection::open(&db_path).map_err(|err| {
+            eprintln!("unlock_profile: Re-open failed: {}", err);
+            err.to_string()
+        })?;
+        conn.pragma_update(None, "key", &key).map_err(|err| {
+            eprintln!("unlock_profile: Re-PRAGMA key failed: {}", err);
+            err.to_string()
+        })?;
+        init_db(&conn).map_err(|err| {
+            eprintln!("unlock_profile: Re-init failed: {}", err);
+            err.to_string()
+        })?;
+        
+        let state = app_handle.state::<AppState>();
+        *state.db.lock().unwrap() = Some(conn);
+        *state.current_profile.lock().unwrap() = Some(profile_id);
+        println!("unlock_profile: Profile database recreated successfully.");
+        return Ok(());
+    }
 
     let state = app_handle.state::<AppState>();
     *state.db.lock().unwrap() = Some(conn);
@@ -758,11 +785,12 @@ pub struct LocalCharacter {
     pub creator_id: Option<String>,
     pub is_world: Option<bool>,
     pub is_downloaded: Option<bool>,
+    pub points: Option<i32>,
 }
 
 fn get_api_base_url() -> String {
     // Obfuscated string for the production API URL
-    obfstr!("https://revtechcompany.com").to_string()
+    obfstr!("https://www.revtechcompany.com").to_string()
 }
 
 #[allow(dead_code)]
@@ -958,12 +986,58 @@ async fn save_offline_ticket(plan: String, status: String, email: String, user_i
     Ok(())
 }
 
+#[tauri::command]
+fn get_platform_name() -> String {
+    if cfg!(target_os = "windows") {
+        "windows".to_string()
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "macos-silicon".to_string()
+        } else {
+            "macos-intel".to_string()
+        }
+    } else if cfg!(target_os = "linux") {
+        "linux".to_string()
+    } else if cfg!(target_os = "android") {
+        "android".to_string()
+    } else {
+        "macos".to_string()
+    }
+}
+
 /// Anti-Piracy: Check binary hashing and version kill-switch
 #[tauri::command]
 async fn check_app_integrity(_app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
     let api_url = get_api_base_url();
     let version = get_app_version();
-    let platform = if cfg!(target_os = "windows") { "windows" } else { "macos" };
+    let platform = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "macos-silicon"
+        } else {
+            "macos-intel"
+        }
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "android") {
+        "android"
+    } else {
+        "macos"
+    };
+
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        return Ok(serde_json::json!({
+            "status": "OK",
+            "message": "App integrity verified (mobile target).",
+            "isOffline": false,
+            "plan": "PLUS",
+            "subscriptionStatus": "ACTIVE",
+            "updateUrl": "",
+        }));
+    }
 
     // 1. Calculate binary hash
     let binary_path = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1099,15 +1173,22 @@ async fn get_api_config() -> Result<serde_json::Value, String> {
 /// Returns the device ID used for auth.
 #[tauri::command]
 fn get_device_id() -> Result<String, String> {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut sys = sysinfo::System::new();
-    sys.refresh_all();
-    let mut hasher = DefaultHasher::new();
-    sys.cpus().iter().for_each(|cpu| cpu.brand().hash(&mut hasher));
-    sys.total_memory().hash(&mut hasher);
-    sysinfo::System::long_os_version().unwrap_or_default().hash(&mut hasher);
-    Ok(format!("{:x}", hasher.finish()))
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        return Ok("mobile_default_device_id".to_string());
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut sys = sysinfo::System::new();
+        sys.refresh_all();
+        let mut hasher = DefaultHasher::new();
+        sys.cpus().iter().for_each(|cpu| cpu.brand().hash(&mut hasher));
+        sys.total_memory().hash(&mut hasher);
+        sysinfo::System::long_os_version().unwrap_or_default().hash(&mut hasher);
+        Ok(format!("{:x}", hasher.finish()))
+    }
 }
 
 /// Login via website API — stores session token in memory.
@@ -1478,6 +1559,124 @@ fn verify_app_pin(pin: String, app_handle: tauri::AppHandle) -> Result<bool, Str
 }
 
 #[tauri::command]
+async fn get_local_ai_host(app_handle: tauri::AppHandle) -> Result<String, String> {
+    let state = app_handle.state::<AppState>();
+    let db_guard = state.db.lock().unwrap();
+    if let Some(db) = db_guard.as_ref() {
+        if let Ok(host) = db.query_row(
+            "SELECT value FROM local_security WHERE key = 'local_ai_host'",
+            [],
+            |row| row.get::<_, String>(0)
+        ) {
+            if !host.trim().is_empty() {
+                return Ok(host);
+            }
+        }
+    }
+    // Return empty on Android so UI shows "not configured" state
+    // On desktop default to localhost
+    if cfg!(target_os = "android") {
+        Ok("".to_string())
+    } else {
+        Ok("127.0.0.1".to_string())
+    }
+}
+
+#[tauri::command]
+async fn set_local_ai_host(host: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let state = app_handle.state::<AppState>();
+    let db_guard = state.db.lock().unwrap();
+    let db = db_guard.as_ref().ok_or("Database not unlocked")?;
+    db.execute(
+        "INSERT OR REPLACE INTO local_security (key, value) VALUES ('local_ai_host', ?1)",
+        params![host.trim()]
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn discover_host(app_handle: tauri::AppHandle) -> Result<String, String> {
+    discover_local_ai_host(&app_handle).await
+        .ok_or_else(|| "No AI server found on the Wi-Fi network.".to_string())
+}
+
+fn resolve_local_ai_host(app_handle: &tauri::AppHandle) -> String {
+    let state = app_handle.state::<AppState>();
+    let db_guard = state.db.lock().unwrap();
+    let mut h = None;
+    if let Some(db) = db_guard.as_ref() {
+        h = db.query_row(
+            "SELECT value FROM local_security WHERE key = 'local_ai_host'",
+            [],
+            |row| row.get::<_, String>(0)
+        ).ok();
+    }
+    h.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+        if cfg!(target_os = "android") {
+            "".to_string()
+        } else {
+            "127.0.0.1".to_string()
+        }
+    })
+}
+
+fn get_local_ip() -> Option<String> {
+    use std::net::UdpSocket;
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    let local_addr = socket.local_addr().ok()?;
+    Some(local_addr.ip().to_string())
+}
+
+async fn discover_local_ai_host(app_handle: &tauri::AppHandle) -> Option<String> {
+    let local_ip = get_local_ip()?;
+    let parts: Vec<&str> = local_ip.split('.').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let prefix = format!("{}.{}.{}.", parts[0], parts[1], parts[2]);
+    
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(300))
+        .timeout(std::time::Duration::from_millis(500))
+        .no_proxy()
+        .build()
+        .ok()?;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    for i in 1..=254 {
+        let ip = format!("{}{}", prefix, i);
+        let client = client.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let health_url = format!("http://{}:1422/health", ip);
+            if let Ok(resp) = client.get(&health_url).send().await {
+                let status = resp.status();
+                if status.is_success() || status.as_u16() == 404 || status.as_u16() == 405 {
+                    let _ = tx.send(ip).await;
+                    return;
+                }
+            }
+            let mlx_url = format!("http://{}:1422/v1/models", ip);
+            if let Ok(resp) = client.get(&mlx_url).send().await {
+                let status = resp.status();
+                if status.is_success() || status.as_u16() == 404 || status.as_u16() == 405 {
+                    let _ = tx.send(ip).await;
+                }
+            }
+        });
+    }
+    drop(tx);
+    
+    if let Some(found_ip) = rx.recv().await {
+        let _ = set_local_ai_host(found_ip.clone(), app_handle.clone()).await;
+        Some(found_ip)
+    } else {
+        None
+    }
+}
+
+#[tauri::command]
 async fn verify_biometrics(_app_handle: tauri::AppHandle) -> Result<bool, String> {
     // Point 8: Native Biometric prompts simulation
     Ok(true)
@@ -1652,7 +1851,7 @@ fn get_local_character(character_id: String, app_handle: tauri::AppHandle) -> Re
     let db = db_guard.as_ref().ok_or("Database not unlocked")?;
     let mut stmt = db.prepare(
         "SELECT id, name, greeting, system_prompt, description, short_description, sex, is_sfw, personality, 
-                 hair_color, eye_color, skin_color, clothes, body, gadgets, image_url, creator_name, is_world, is_downloaded, creator_id 
+                 hair_color, eye_color, skin_color, clothes, body, gadgets, image_url, creator_name, is_world, is_downloaded, creator_id, points 
           FROM local_characters_v2 WHERE id = ?1"
     ).map_err(|e| e.to_string())?;
 
@@ -1679,6 +1878,7 @@ fn get_local_character(character_id: String, app_handle: tauri::AppHandle) -> Re
             is_world: Some(row.get::<_, Option<i32>>(17).unwrap_or(Some(0)) == Some(1)),
             is_downloaded: Some(row.get::<_, Option<i32>>(18).unwrap_or(Some(0)) == Some(1)),
             creator_id: row.get(19).map_err(|e| e.to_string())?,
+            points: row.get(20).map_err(|e| e.to_string())?,
         }))
     } else {
         Ok(None)
@@ -1693,7 +1893,7 @@ fn get_all_local_characters(app_handle: tauri::AppHandle) -> Result<Vec<LocalCha
     let db = db_guard.as_ref().ok_or("Database not unlocked")?;
     let mut stmt = db.prepare(
         "SELECT id, name, greeting, system_prompt, description, short_description, sex, is_sfw, personality, 
-                 hair_color, eye_color, skin_color, clothes, body, gadgets, image_url, creator_name, is_world, is_downloaded, creator_id 
+                 hair_color, eye_color, skin_color, clothes, body, gadgets, image_url, creator_name, is_world, is_downloaded, creator_id, points 
          FROM local_characters_v2"
     ).map_err(|e| e.to_string())?;
 
@@ -1719,6 +1919,7 @@ fn get_all_local_characters(app_handle: tauri::AppHandle) -> Result<Vec<LocalCha
             is_world: Some(row.get::<_, Option<i32>>(17).unwrap_or(Some(0)) == Some(1)),
             is_downloaded: Some(row.get::<_, Option<i32>>(18).unwrap_or(Some(0)) == Some(1)),
             creator_id: row.get(19)?,
+            points: row.get(20)?,
         })
     }).map_err(|e| e.to_string())?;
 
@@ -1770,17 +1971,15 @@ async fn download_character(character_id: String, subscription_plan: String, app
         }
 
         // 2. Weekly downloads
-        if plan != "PRO" {
-            let seven_days_ago = now - 7 * 24 * 3600;
-            let weekly_downloads: i64 = db.query_row(
-                "SELECT COUNT(*) FROM character_downloads WHERE downloaded_at > ?1",
-                params![seven_days_ago],
-                |row| row.get(0)
-            ).unwrap_or(0);
+        let seven_days_ago = now - 7 * 24 * 3600;
+        let weekly_downloads: i64 = db.query_row(
+            "SELECT COUNT(*) FROM character_downloads WHERE downloaded_at > ?1",
+            params![seven_days_ago],
+            |row| row.get(0)
+        ).unwrap_or(0);
 
-            if weekly_downloads >= 3 {
-                return Err("Weekly limit reached! You can download at most 3 characters per week on the Free/Plus plan. Upgrade to Pro for unlimited downloads.".to_string());
-            }
+        if weekly_downloads >= 3 {
+            return Err("Weekly limit reached! You can download at most 3 characters per week.".to_string());
         }
     }
 
@@ -1861,6 +2060,7 @@ async fn download_character(character_id: String, subscription_plan: String, app
         creator_id: data["creatorId"].as_str().map(|s| s.to_string()),
         is_world: data["isWorld"].as_bool(),
         is_downloaded: Some(true),
+        points: data["points"].as_i64().map(|p| p as i32),
     };
 
     let db_guard = state.db.lock().unwrap();
@@ -1870,9 +2070,9 @@ async fn download_character(character_id: String, subscription_plan: String, app
         "INSERT OR REPLACE INTO local_characters_v2 (
             id, name, greeting, system_prompt, description, short_description, sex, is_sfw, personality, 
             hair_color, eye_color, skin_color, clothes, body, gadgets, image_url, 
-            creator_name, downloaded_at, is_world, is_downloaded, creator_id
+            creator_name, downloaded_at, is_world, is_downloaded, creator_id, points
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             character.id, character.name, character.greeting, character.system_prompt,
             character.description, character.short_description, character.sex, character.is_sfw, character.personality,
@@ -1880,7 +2080,8 @@ async fn download_character(character_id: String, subscription_plan: String, app
             character.body, character.gadgets, character.image_url, character.creator_name, now,
             character.is_world.unwrap_or(false) as i32,
             1, // is_downloaded = 1
-            character.creator_id
+            character.creator_id,
+            character.points.unwrap_or(0),
         ],
     ).map_err(|e| e.to_string())?;
 
@@ -1907,9 +2108,9 @@ fn save_cloud_character_stub(character: LocalCharacter, app_handle: tauri::AppHa
         "INSERT OR REPLACE INTO local_characters_v2 (
             id, name, greeting, system_prompt, description, short_description, sex, is_sfw, personality, 
             hair_color, eye_color, skin_color, clothes, body, gadgets, image_url, 
-            creator_name, downloaded_at, is_world, is_downloaded, creator_id
+            creator_name, downloaded_at, is_world, is_downloaded, creator_id, points
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             character.id, character.name, character.greeting, character.system_prompt,
             character.description, character.short_description, character.sex, character.is_sfw, character.personality,
@@ -1917,7 +2118,8 @@ fn save_cloud_character_stub(character: LocalCharacter, app_handle: tauri::AppHa
             character.body, character.gadgets, character.image_url, character.creator_name, now,
             character.is_world.unwrap_or(false) as i32,
             0, // is_downloaded = 0 (cloud usage only)
-            character.creator_id
+            character.creator_id,
+            character.points.unwrap_or(0),
         ],
     ).map_err(|e| e.to_string())?;
 
@@ -1942,12 +2144,82 @@ fn delete_downloaded_character(character_id: String, app_handle: tauri::AppHandl
 #[tauri::command]
 async fn create_character(payload: serde_json::Value, app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
     let state = app_handle.state::<AppState>();
+
+    let map = payload.as_object().ok_or("Payload is not an object".to_string())?.clone();
+
+    // ── Private character: save locally only, never hit the server ──
+    let is_private = map.get("isPrivate").and_then(|v| v.as_bool()).unwrap_or(false);
+    if is_private {
+        let db_guard = state.db.lock().unwrap();
+        let db = db_guard.as_ref().ok_or("Database not unlocked")?;
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+
+        let private_id = format!("private-{}", now);
+
+        let name        = map.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let description = map.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let short_desc  = map.get("shortDescription").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let sex         = map.get("sex").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let is_sfw      = map.get("isSFW").and_then(|v| v.as_bool()).unwrap_or(true) as i32;
+        let is_world    = map.get("isWorld").and_then(|v| v.as_bool()).unwrap_or(false) as i32;
+        let personality = map.get("personality").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let hair_color  = map.get("hairColor").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let eye_color   = map.get("eyeColor").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let skin_color  = map.get("skinColor").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let clothes     = map.get("clothes").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let body        = map.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let gadgets     = map.get("gadgets").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let greeting    = map.get("greeting").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let image_url   = map.get("imageUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+        db.execute(
+            "INSERT OR REPLACE INTO local_characters_v2 (
+                id, name, greeting, system_prompt, description, short_description, sex, is_sfw, personality,
+                hair_color, eye_color, skin_color, clothes, body, gadgets, image_url,
+                creator_name, downloaded_at, is_world, is_downloaded, creator_id
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, 0, '')",
+            rusqlite::params![
+                private_id, name, greeting, description,
+                description, short_desc, sex, is_sfw, personality,
+                hair_color, eye_color, skin_color, clothes, body, gadgets,
+                image_url, "You", now, is_world
+            ],
+        ).map_err(|e| e.to_string())?;
+
+        let character = serde_json::json!({
+            "id": private_id,
+            "name": name,
+            "description": description,
+            "shortDescription": short_desc,
+            "sex": sex,
+            "isSFW": is_sfw == 1,
+            "isWorld": is_world == 1,
+            "isPrivate": true,
+            "personality": personality,
+            "hairColor": hair_color,
+            "eyeColor": eye_color,
+            "skinColor": skin_color,
+            "clothes": clothes,
+            "body": body,
+            "gadgets": gadgets,
+            "greeting": greeting,
+            "imageUrl": image_url,
+            "creatorName": "You",
+            "creatorId": "",
+            "points": 0,
+        });
+
+        return Ok(serde_json::json!({ "character": character }));
+    }
+
+    // ── Public character: compress fields and post to cloud API ──
     let token = state.session_token.lock().unwrap().clone()
         .ok_or("Not logged in".to_string())?;
 
-    let mut map = payload.as_object().ok_or("Payload is not an object".to_string())?.clone();
-
-    // Compress dense fields
+    let mut map = map;
     for field in &["personality", "greeting", "clothes", "body", "gadgets"] {
         if let Some(val) = map.get(*field) {
             if let Some(s) = val.as_str() {
@@ -2012,6 +2284,28 @@ async fn edit_character(character_id: String, payload: serde_json::Value, app_ha
     Ok(data)
 }
 
+#[tauri::command]
+async fn increment_character_points(character_id: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let state = app_handle.state::<AppState>();
+    let token = state.session_token.lock().unwrap().clone().unwrap_or_default();
+
+    let base_url = get_api_base_url();
+    let api_url = format!("{}/api/desktop/characters/{}/points", base_url, character_id);
+    let client = reqwest::Client::new();
+    
+    let mut req = client.post(&api_url);
+    if !token.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", token));
+    }
+    
+    let res = req.send().await
+        .map_err(|e| format!("Failed to send points request: {}", e))?;
+        
+    let status = res.status();
+    println!("increment_character_points: {} -> status: {}", character_id, status);
+    Ok(())
+}
+
 /// Cache a character profile in the local SQLite database.
 #[tauri::command]
 fn cache_character(character: LocalCharacter, app_handle: tauri::AppHandle) -> Result<(), String> {
@@ -2025,9 +2319,9 @@ fn cache_character(character: LocalCharacter, app_handle: tauri::AppHandle) -> R
         "INSERT OR REPLACE INTO local_characters_v2 (
             id, name, greeting, system_prompt, description, short_description, sex, is_sfw, personality, 
             hair_color, eye_color, skin_color, clothes, body, gadgets, image_url, 
-            creator_name, downloaded_at, is_world, is_downloaded, creator_id
+            creator_name, downloaded_at, is_world, is_downloaded, creator_id, points
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             character.id, character.name, character.greeting, character.system_prompt,
             character.description, character.short_description, character.sex, character.is_sfw, character.personality,
@@ -2035,7 +2329,8 @@ fn cache_character(character: LocalCharacter, app_handle: tauri::AppHandle) -> R
             character.body, character.gadgets, character.image_url, character.creator_name, now,
             character.is_world.unwrap_or(false) as i32,
             character.is_downloaded.unwrap_or(false) as i32,
-            character.creator_id
+            character.creator_id,
+            character.points.unwrap_or(0),
         ],
     ).map_err(|e| e.to_string())?;
     Ok(())
@@ -2172,6 +2467,88 @@ async fn save_message(character_id: String, conversation_id: String, role: Strin
 
     Ok(())
 }
+#[tauri::command]
+async fn edit_last_ai_message(character_id: String, conversation_id: String, new_content: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let state = app_handle.state::<AppState>();
+    let db_guard = state.db.lock().unwrap();
+    let db = db_guard.as_ref().ok_or("Database not unlocked")?;
+    
+    let last_ai: Option<(i64, String)> = db.query_row(
+        "SELECT id, content FROM chat_messages_v3 WHERE character_id = ?1 AND conversation_id = ?2 AND role = 'AI' ORDER BY id DESC LIMIT 1",
+        params![character_id, conversation_id],
+        |row| Ok((row.get(0)?, row.get::<_, String>(1)?))
+    ).ok();
+    
+    if let Some((msg_id, old_content)) = last_ai {
+        db.execute(
+            "UPDATE chat_messages_v3 SET content = ?1 WHERE id = ?2",
+            params![new_content.trim(), msg_id]
+        ).map_err(|e| e.to_string())?;
+        
+        let character_name = db.query_row(
+            "SELECT name FROM local_characters_v2 WHERE id = ?1",
+            params![character_id],
+            |row| row.get::<_, String>(0)
+        ).unwrap_or_else(|_| "Character".to_string());
+        
+        let old_memory_content = format!("{}: {}", character_name, old_content.trim());
+        let new_memory_content = format!("{}: {}", character_name, new_content.trim());
+        
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_memories_v2 WHERE character_id = ?1 AND content = ?2)",
+            params![character_id, old_memory_content],
+            |row| row.get(0)
+        ).unwrap_or(false);
+        
+        if exists {
+            db.execute(
+                "UPDATE local_memories_v2 SET content = ?1 WHERE character_id = ?2 AND content = ?3",
+                params![new_memory_content, character_id, old_memory_content]
+            ).map_err(|e| e.to_string())?;
+        } else {
+            let mem_id = format!("mem-{}", uuid::Uuid::new_v4());
+            db.execute(
+                "INSERT INTO local_memories_v2 (id, character_id, title, content) VALUES (?1, ?2, 'Chat Memory (AI)', ?3)",
+                params![mem_id, character_id, new_memory_content]
+            ).map_err(|e| e.to_string())?;
+        }
+    }
+    
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_last_ai_message(character_id: String, conversation_id: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let state = app_handle.state::<AppState>();
+    let db_guard = state.db.lock().unwrap();
+    let db = db_guard.as_ref().ok_or("Database not unlocked")?;
+    
+    let last_ai: Option<(i64, String)> = db.query_row(
+        "SELECT id, content FROM chat_messages_v3 WHERE character_id = ?1 AND conversation_id = ?2 AND role = 'AI' ORDER BY id DESC LIMIT 1",
+        params![character_id, conversation_id],
+        |row| Ok((row.get(0)?, row.get::<_, String>(1)?))
+    ).ok();
+    
+    if let Some((msg_id, content)) = last_ai {
+        db.execute("DELETE FROM chat_messages_v3 WHERE id = ?1", params![msg_id]).map_err(|e| e.to_string())?;
+        
+        let character_name = db.query_row(
+            "SELECT name FROM local_characters_v2 WHERE id = ?1",
+            params![character_id],
+            |row| row.get::<_, String>(0)
+        ).unwrap_or_else(|_| "Character".to_string());
+        
+        let memory_content = format!("{}: {}", character_name, content.trim());
+        
+        db.execute(
+            "DELETE FROM local_memories_v2 WHERE character_id = ?1 AND content = ?2",
+            params![character_id, memory_content]
+        ).map_err(|e| e.to_string())?;
+    }
+    
+    Ok(())
+}
+
 
 /// Clear all messages for a character (delete conversation).
 #[tauri::command]
@@ -2297,63 +2674,53 @@ fn get_gpu_vram_gb() -> Option<f64> {
 }
 
 fn get_auto_target_model() -> TargetModel {
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    let total_ram_gb = sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
-
     let is_ios = cfg!(target_os = "ios");
     let is_android = cfg!(target_os = "android");
 
     if is_ios || is_android {
-        TargetModel {
-            repo: "noctrex/Huihui-Qwen3-VL-2B-Instruct-abliterated-GGUF".to_string(),
-            filename: "Huihui-Qwen3-VL-2B-Instruct-abliterated-IQ3_XXS.gguf".to_string(),
-            url: "https://huggingface.co/noctrex/Huihui-Qwen3-VL-2B-Instruct-abliterated-GGUF/resolve/main/Huihui-Qwen3-VL-2B-Instruct-abliterated-IQ3_XXS.gguf".to_string(),
+        return TargetModel {
+            repo: "mradermacher/Huihui-gemma-4-E2B-it-abliterated-v2-i1-GGUF".to_string(),
+            filename: "Huihui-gemma-4-E2B-it-abliterated-v2.i1-Q3_K_M.gguf".to_string(),
+            url: "https://huggingface.co/mradermacher/Huihui-gemma-4-E2B-it-abliterated-v2-i1-GGUF/resolve/main/Huihui-gemma-4-E2B-it-abliterated-v2.i1-Q3_K_M.gguf".to_string(),
             is_mlx: false,
             mlx_files: vec![],
-            mmproj_url: Some("https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF/resolve/main/qwen3-vl-mmproj.gguf".to_string()),
-            mmproj_filename: Some("qwen3-vl-mmproj.gguf".to_string()),
-        }
-    } else {
+            mmproj_url: Some("https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/mmproj-F16.gguf".to_string()),
+            mmproj_filename: Some("gemma-4-mmproj.gguf".to_string()),
+        };
+    }
+
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let total_ram_gb = sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
+
+    let mut active_mem = total_ram_gb;
+    if !is_ios && !is_android {
         // macOS, Windows or Linux: check GPU VRAM first, fallback to System RAM
-        let mut active_mem = total_ram_gb;
         if let Some(vram) = get_gpu_vram_gb() {
             active_mem = vram;
         }
+    }
 
-        if active_mem <= 8.5 {
-            // <= 8GB RAM/VRAM → 2B IQ3_XXS GGUF
-            TargetModel {
-                repo: "noctrex/Huihui-Qwen3-VL-2B-Instruct-abliterated-GGUF".to_string(),
-                filename: "Huihui-Qwen3-VL-2B-Instruct-abliterated-IQ3_XXS.gguf".to_string(),
-                url: "https://huggingface.co/noctrex/Huihui-Qwen3-VL-2B-Instruct-abliterated-GGUF/resolve/main/Huihui-Qwen3-VL-2B-Instruct-abliterated-IQ3_XXS.gguf".to_string(),
-                is_mlx: false,
-                mlx_files: vec![],
-                mmproj_url: Some("https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF/resolve/main/qwen3-vl-mmproj.gguf".to_string()),
-                mmproj_filename: Some("qwen3-vl-mmproj.gguf".to_string()),
-            }
-        } else if active_mem < 12.0 {
-            // >8GB but < 12GB → 4B IQ3_M GGUF
-            TargetModel {
-                repo: "noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF".to_string(),
-                filename: "Huihui-Qwen3-VL-4B-Instruct-abliterated-IQ3_M.gguf".to_string(),
-                url: "https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF/resolve/main/Huihui-Qwen3-VL-4B-Instruct-abliterated-IQ3_M.gguf".to_string(),
-                is_mlx: false,
-                mlx_files: vec![],
-                mmproj_url: Some("https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF/resolve/main/qwen3-vl-mmproj.gguf".to_string()),
-                mmproj_filename: Some("qwen3-vl-mmproj.gguf".to_string()),
-            }
-        } else {
-            // >= 12GB → 4B Q4_K_M GGUF
-            TargetModel {
-                repo: "noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF".to_string(),
-                filename: "Huihui-Qwen3-VL-4B-Instruct-abliterated-Q4_K_M.gguf".to_string(),
-                url: "https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF/resolve/main/Huihui-Qwen3-VL-4B-Instruct-abliterated-Q4_K_M.gguf".to_string(),
-                is_mlx: false,
-                mlx_files: vec![],
-                mmproj_url: Some("https://huggingface.co/noctrex/Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF/resolve/main/qwen3-vl-mmproj.gguf".to_string()),
-                mmproj_filename: Some("qwen3-vl-mmproj.gguf".to_string()),
-            }
+    if active_mem < 10.0 {
+        TargetModel {
+            repo: "mradermacher/Huihui-gemma-4-E2B-it-abliterated-v2-i1-GGUF".to_string(),
+            filename: "Huihui-gemma-4-E2B-it-abliterated-v2.i1-Q3_K_M.gguf".to_string(),
+            url: "https://huggingface.co/mradermacher/Huihui-gemma-4-E2B-it-abliterated-v2-i1-GGUF/resolve/main/Huihui-gemma-4-E2B-it-abliterated-v2.i1-Q3_K_M.gguf".to_string(),
+            is_mlx: false,
+            mlx_files: vec![],
+            mmproj_url: Some("https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/mmproj-F16.gguf".to_string()),
+            mmproj_filename: Some("gemma-4-mmproj.gguf".to_string()),
+        }
+    } else {
+        // 10GB+ → E2B Q4_K_M (E4B gated 401 on HF — keep E2B until verified public)
+        TargetModel {
+            repo: "mradermacher/Huihui-gemma-4-E2B-it-abliterated-v2-i1-GGUF".to_string(),
+            filename: "Huihui-gemma-4-E2B-it-abliterated-v2.i1-Q4_K_M.gguf".to_string(),
+            url: "https://huggingface.co/mradermacher/Huihui-gemma-4-E2B-it-abliterated-v2-i1-GGUF/resolve/main/Huihui-gemma-4-E2B-it-abliterated-v2.i1-Q4_K_M.gguf".to_string(),
+            is_mlx: false,
+            mlx_files: vec![],
+            mmproj_url: Some("https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/mmproj-F16.gguf".to_string()),
+            mmproj_filename: Some("gemma-4-mmproj.gguf".to_string()),
         }
     }
 }
@@ -2362,42 +2729,76 @@ fn get_auto_target_model() -> TargetModel {
 fn get_model_status(app_handle: tauri::AppHandle, _quant: Option<String>) -> Result<ModelStatus, String> {
     let target = get_auto_target_model();
     
+    // On Android: check if model GGUF is actually downloaded to app data dir.
+    // The model runs locally on-device via the bundled llama-server binary.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let model_path = app_handle.path().app_data_dir()
+            .map(|d| d.join("models").join(&target.filename))
+            .ok();
+        let installed = model_path.as_ref().map(|p| p.exists()).unwrap_or(false);
+        let size_bytes = if installed {
+            model_path.as_ref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+                .unwrap_or(0)
+        } else { 0 };
+        return Ok(ModelStatus {
+            installed,
+            path: model_path.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+            size_bytes,
+            repo: target.repo,
+            filename: target.filename,
+            is_mlx: false,
+            device_os: if cfg!(target_os = "android") { "Android" } else { "iOS" }.to_string(),
+            device_ram_gb: 6.0,
+            device_strength: "On-Device (llama.cpp)".to_string(),
+        });
+    }
+
     let model_path = app_handle.path().app_data_dir()
         .map_err(|e| format!("Path error: {}", e))?
         .join("models").join(&target.filename);
 
+    let mmproj_path = target.mmproj_filename.as_ref().map(|f| model_path.parent().unwrap().join(f));
     let installed = if target.is_mlx {
         model_path.exists() && model_path.join("model.safetensors").exists()
     } else {
-        model_path.exists()
+        model_path.exists() && (target.mmproj_url.is_none() || mmproj_path.as_ref().map(|p| p.exists()).unwrap_or(true))
     };
 
     let size_bytes = if installed {
         if target.is_mlx {
             dir_size(&model_path).unwrap_or(0)
         } else {
-            fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0)
+            let m_size = fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0);
+            let mm_size = mmproj_path.as_ref().and_then(|p| fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+            m_size + mm_size
         }
     } else {
         0
     };
 
-    let mut sys = sysinfo::System::new();
-    sys.refresh_memory();
-    let total_ram_gb = sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
-
-    let mut active_mem = total_ram_gb;
-    let mut detected_vram = false;
     let is_ios = cfg!(target_os = "ios");
     let is_android = cfg!(target_os = "android");
     let is_macos = cfg!(target_os = "macos");
 
-    if !is_ios && !is_android && !is_macos {
-        if let Some(vram) = get_gpu_vram_gb() {
-            active_mem = vram;
-            detected_vram = true;
+    let (total_ram_gb, active_mem, detected_vram) = if is_ios || is_android {
+        (6.0, 6.0, false)
+    } else {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        let ram = sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
+        let mut active = ram;
+        let mut vram_ok = false;
+        if !is_macos {
+            if let Some(vram) = get_gpu_vram_gb() {
+                active = vram;
+                vram_ok = true;
+            }
         }
-    }
+        (ram, active, vram_ok)
+    };
 
     let device_os = if is_macos {
         "macOS"
@@ -2458,14 +2859,17 @@ async fn download_single_file(
     let total_size = response.content_length().unwrap_or(0);
     let tmp_path = dest_path.with_extension(tmp_ext);
 
-    let file = fs::File::create(&tmp_path).map_err(|e| format!("File create error: {}", e))?;
-    let mut writer = BufWriter::new(file);
+    // Use async file with larger buffer for speed (128KB)
+    let file = tokio::fs::File::create(&tmp_path).await
+        .map_err(|e| format!("File create error: {}", e))?;
+    let mut writer = tokio::io::BufWriter::with_capacity(128 * 1024, file);
     let mut hasher = Sha256::new();
     let mut downloaded = 0u64;
     let mut last_progress = -1.0f64;
 
+    use tokio::io::AsyncWriteExt;
     while let Some(chunk) = response.chunk().await.map_err(|e| format!("Chunk error: {}", e))? {
-        writer.write_all(&chunk).map_err(|e| format!("Write error: {}", e))?;
+        writer.write_all(&chunk).await.map_err(|e| format!("Write error: {}", e))?;
         hasher.update(&chunk);
         downloaded += chunk.len() as u64;
 
@@ -2478,10 +2882,11 @@ async fn download_single_file(
         }
     }
 
-    writer.flush().map_err(|e| format!("Flush error: {}", e))?;
+    writer.flush().await.map_err(|e| format!("Flush error: {}", e))?;
     drop(writer);
 
-    fs::rename(&tmp_path, dest_path).map_err(|e| format!("Rename error: {}", e))?;
+    tokio::fs::rename(&tmp_path, dest_path).await
+        .map_err(|e| format!("Rename error: {}", e))?;
 
     let hash = format!("{:x}", hasher.finalize());
     Ok(hash)
@@ -2489,6 +2894,10 @@ async fn download_single_file(
 
 #[tauri::command]
 async fn download_ai_model(app_handle: tauri::AppHandle, _quant: Option<String>) -> Result<(), String> {
+    // On Android/iOS the model downloads to the device's app data dir
+    // and runs on-device via the bundled llama-server binary.
+    // No early return here — fall through to the normal download logic.
+
     let target = get_auto_target_model();
     let model_dir = app_handle.path().app_data_dir()
         .map_err(|e| format!("Path error: {}", e))?
@@ -2504,56 +2913,64 @@ async fn download_ai_model(app_handle: tauri::AppHandle, _quant: Option<String>)
         .map_err(|e| format!("Client error: {}", e))?;
 
     if target.is_mlx {
-        // Multi-file MLX download
+        // Multi-file MLX download — parallel for speed
         fs::create_dir_all(&model_path).map_err(|e| format!("MLX dir error: {}", e))?;
 
         let total_files = target.mlx_files.len();
-        for (i, mlx_file) in target.mlx_files.iter().enumerate() {
-            let file_url = format!("https://huggingface.co/{}/resolve/main/{}", target.repo, mlx_file);
-            let out_file_path = model_path.join(mlx_file);
+        // Filter to only files that need downloading
+        let to_download: Vec<(usize, String)> = target.mlx_files.iter().enumerate()
+            .filter(|(_, f)| !model_path.join(f).exists())
+            .map(|(i, f)| (i, f.clone()))
+            .collect();
 
-            if out_file_path.exists() {
-                let progress = ((i + 1) as f64 / total_files as f64) * 100.0;
-                let _ = app_handle.emit("model_download_progress", progress);
-                continue;
-            }
-
-            let resp = client.get(&file_url).send().await;
-            let mut response = match resp {
-                Ok(r) => {
-                    if !r.status().is_success() {
-                        // ignore 404/not found metadata files
-                        continue;
+        if to_download.is_empty() {
+            let _ = app_handle.emit("model_download_progress", 100.0);
+        } else {
+            // Download up to 4 files in parallel via JoinSet
+            let mut join_set = tokio::task::JoinSet::new();
+            for (idx, mlx_file) in to_download {
+                let client = client.clone();
+                let model_path = model_path.clone();
+                let app_handle = app_handle.clone();
+                let total_files = total_files;
+                let repo = target.repo.clone();
+                join_set.spawn(async move {
+                    let file_url = format!("https://huggingface.co/{}/resolve/main/{}", repo, mlx_file);
+                    let out_file_path = model_path.join(&mlx_file);
+                    let resp = client.get(&file_url).send().await;
+                    let mut response = match resp {
+                        Ok(r) if r.status().is_success() => r,
+                        _ => return,
+                    };
+                    let total_size = response.content_length().unwrap_or(0);
+                    let tmp_path = out_file_path.with_extension("tmp");
+                    let file = match tokio::fs::File::create(&tmp_path).await {
+                        Ok(f) => f, Err(_) => return,
+                    };
+                    let mut writer = tokio::io::BufWriter::with_capacity(128 * 1024, file);
+                    let mut downloaded = 0u64;
+                    use tokio::io::AsyncWriteExt;
+                    loop {
+                        let chunk_opt = match response.chunk().await {
+                            Ok(c) => c,
+                            Err(_) => break,
+                        };
+                        let Some(chunk) = chunk_opt else { break; };
+                        if writer.write_all(&chunk).await.is_err() { break; }
+                        downloaded += chunk.len() as u64;
+                        if total_size > 0 {
+                            let file_progress = downloaded as f64 / total_size as f64;
+                            let overall = ((idx as f64 + file_progress) / total_files as f64) * 100.0;
+                            let _ = app_handle.emit("model_download_progress", overall);
+                        }
                     }
-                    r
-                }
-                Err(_) => continue,
-            };
-
-            let total_size = response.content_length().unwrap_or(0);
-            let tmp_path = out_file_path.with_extension("tmp");
-            let file = fs::File::create(&tmp_path).map_err(|e| format!("File create error: {}", e))?;
-            let mut writer = BufWriter::new(file);
-            let mut downloaded = 0u64;
-
-            while let Some(chunk) = response.chunk().await.map_err(|e| format!("Chunk error: {}", e))? {
-                writer.write_all(&chunk).map_err(|e| format!("Write error: {}", e))?;
-                downloaded += chunk.len() as u64;
-
-                let file_progress = if total_size > 0 {
-                    downloaded as f64 / total_size as f64
-                } else {
-                    1.0
-                };
-                let overall_progress = ((i as f64 + file_progress) / total_files as f64) * 100.0;
-                let _ = app_handle.emit("model_download_progress", overall_progress);
+                    let _ = writer.flush().await;
+                    let _ = tokio::fs::rename(&tmp_path, &out_file_path).await;
+                });
             }
-
-            writer.flush().map_err(|e| format!("Flush error: {}", e))?;
-            drop(writer);
-            fs::rename(&tmp_path, &out_file_path).map_err(|e| format!("Rename error: {}", e))?;
+            while join_set.join_next().await.is_some() {}
+            let _ = app_handle.emit("model_download_progress", 100.0);
         }
-
         let _ = app_handle.emit("model_download_complete", serde_json::json!({
             "path": model_path.to_string_lossy()
         }));
@@ -2633,6 +3050,12 @@ fn delete_ai_model(app_handle: tauri::AppHandle, _quant: Option<String>) -> Resu
             fs::remove_dir_all(&model_path).map_err(|e| format!("Delete error: {}", e))?;
         } else {
             fs::remove_file(&model_path).map_err(|e| format!("Delete error: {}", e))?;
+            let mmproj_path = target.mmproj_filename.as_ref().map(|f| model_path.parent().unwrap().join(f));
+            if let Some(ref p) = mmproj_path {
+                if p.exists() {
+                    let _ = fs::remove_file(p);
+                }
+            }
         }
     }
     
@@ -2781,7 +3204,7 @@ fn clone_character_for_chat(master_id: String, conversation_id: String, app_hand
     // 2. Read master character
     let mut stmt = db.prepare(
         "SELECT name, greeting, system_prompt, description, short_description, sex, is_sfw, personality, 
-                hair_color, eye_color, skin_color, clothes, body, gadgets, image_url, creator_name, is_world, is_downloaded, creator_id 
+                hair_color, eye_color, skin_color, clothes, body, gadgets, image_url, creator_name, is_world, is_downloaded, creator_id, points 
          FROM local_characters_v2 WHERE id = ?1"
     ).map_err(|e| e.to_string())?;
 
@@ -2806,18 +3229,19 @@ fn clone_character_for_chat(master_id: String, conversation_id: String, app_hand
         let is_world: Option<i32> = row.get(16).map_err(|e| e.to_string())?;
         let is_downloaded: Option<i32> = row.get(17).map_err(|e| e.to_string())?;
         let creator_id: Option<String> = row.get(18).map_err(|e| e.to_string())?;
+        let points: Option<i32> = row.get(19).map_err(|e| e.to_string())?;
 
         // Insert new clone
         db.execute(
             "INSERT INTO local_characters_v2 (
                 id, name, greeting, system_prompt, description, short_description, sex, is_sfw, personality, 
-                hair_color, eye_color, skin_color, clothes, body, gadgets, image_url, creator_name, downloaded_at, is_world, is_downloaded, creator_id
+                hair_color, eye_color, skin_color, clothes, body, gadgets, image_url, creator_name, downloaded_at, is_world, is_downloaded, creator_id, points
              ) 
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 cloned_id, name, greeting, system_prompt, description, short_description, sex, is_sfw, personality, 
                 hair_color, eye_color, skin_color, clothes, body, gadgets, image_url, creator_name, now, 
-                is_world.unwrap_or(0), is_downloaded.unwrap_or(0), creator_id
+                is_world.unwrap_or(0), is_downloaded.unwrap_or(0), creator_id, points.unwrap_or(0)
             ]
         ).map_err(|e| e.to_string())?;
 
@@ -2856,6 +3280,520 @@ fn clone_character_for_chat(master_id: String, conversation_id: String, app_hand
 /// Returns the complete response string.
 static IS_GENERATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn hash_text(text: &str) -> String {
+    use sha2::{Sha256, Digest};
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+async fn get_embedding(client: &reqwest::Client, text: &str, host: &str) -> Option<Vec<f32>> {
+    let url = format!("http://{}:1422/embedding", host);
+    let body = serde_json::json!({
+        "content": text
+    });
+    if let Ok(resp) = client.post(&url).json(&body).timeout(std::time::Duration::from_millis(1500)).send().await {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = val.get("embedding").and_then(|v| v.as_array()) {
+                    let vec: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+                    if !vec.is_empty() {
+                        return Some(vec);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+// ─── TPM helpers: rough token estimate (~4 chars = 1 token) & truncation ───
+#[inline]
+fn est_tokens(s: &str) -> usize {
+    ((s.len() as f32) / 4.0).ceil() as usize
+}
+fn truncate_to_tokens(s: &str, max_tokens: usize) -> String {
+    let max_chars = max_tokens.saturating_mul(4);
+    if s.len() <= max_chars {
+        return s.to_string();
+    }
+    // cut at valid char boundary and prefer last whitespace
+    let mut end = max_chars;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &s[..end];
+    if let Some(pos) = slice.rfind(|c: char| c.is_whitespace()) {
+        if pos > max_chars.saturating_sub(200) {
+            return slice[..pos].to_string();
+        }
+    }
+    slice.to_string()
+}
+
+async fn run_cloud_inference(
+    character_id: String,
+    conversation_id: String,
+    user_message: String,
+    user_persona: Option<String>,
+    on_token: tauri::ipc::Channel<String>,
+    app_handle: tauri::AppHandle,
+    cloud_provider: Option<String>,
+    cloud_api_key: String,
+) -> Result<String, String> {
+    #[allow(dead_code)]
+    struct ChatMessage {
+        id: i64,
+        character_id: String,
+        conversation_id: String,
+        role: String,
+        content: String,
+        created_at: i64,
+    }
+
+    if IS_GENERATING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        println!("run_cloud_inference: Already running an inference session. Skipping duplicate call.");
+        return Ok("".to_string());
+    }
+
+    struct GeneratingGuard;
+    impl Drop for GeneratingGuard {
+        fn drop(&mut self) {
+            IS_GENERATING.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _guard = GeneratingGuard;
+
+    let state = app_handle.state::<AppState>();
+
+    // Delete last AI message if rewrite is requested
+    let is_rewrite = user_message.starts_with("[REWRITE LAST MESSAGE]");
+    if is_rewrite {
+        let db_guard = state.db.lock().unwrap();
+        if let Some(db) = db_guard.as_ref() {
+            let last_ai: Option<(i64, String)> = db.query_row(
+                "SELECT id, content FROM chat_messages_v3 WHERE character_id = ?1 AND conversation_id = ?2 AND role = 'AI' ORDER BY id DESC LIMIT 1",
+                params![character_id, conversation_id],
+                |row| Ok((row.get(0)?, row.get::<_, String>(1)?))
+            ).ok();
+            
+            if let Some((msg_id, content)) = last_ai {
+                let _ = db.execute("DELETE FROM chat_messages_v3 WHERE id = ?1", params![msg_id]);
+                
+                let character_name: String = db.query_row(
+                    "SELECT name FROM local_characters_v2 WHERE id = ?1",
+                    params![character_id],
+                    |row| row.get(0)
+                ).unwrap_or_else(|_| "Character".to_string());
+                
+                let memory_content = format!("{}: {}", character_name, content.trim());
+                let _ = db.execute(
+                    "DELETE FROM local_memories_v2 WHERE character_id = ?1 AND content = ?2",
+                    params![character_id, memory_content]
+                );
+            }
+        }
+    }
+
+    // ─── QUERY DATABASE FOR SYSTEM PROMPT & CHARACTER ───
+    let character_name: String;
+    let is_world: bool;
+
+    let system_prompt = {
+        let db_guard = state.db.lock().unwrap();
+        let db = db_guard.as_ref().ok_or("Database not unlocked")?;
+        let result = db.query_row(
+            "SELECT name, sex, description, is_sfw, personality, hair_color, eye_color, skin_color, clothes, body, gadgets, greeting, system_prompt, is_world FROM local_characters_v2 WHERE id = ?1",
+            params![character_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i32>>(3)?.unwrap_or(0) == 1,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<String>>(12)?,
+                    row.get::<_, Option<i32>>(13)?.unwrap_or(0) == 1,
+                ))
+            }
+        ).map_err(|e| e.to_string())?;
+
+        character_name = result.0;
+        is_world = result.13;
+
+        let char_sex = result.1.unwrap_or_default();
+        let char_desc = result.2.unwrap_or_default();
+        let is_sfw = result.3;
+        let char_personality = result.4.unwrap_or_default();
+        let char_hair = result.5.unwrap_or_default();
+        let char_eye = result.6.unwrap_or_default();
+        let char_skin = result.7.unwrap_or_default();
+        let char_clothes = result.8.unwrap_or_default();
+        let char_body = result.9.unwrap_or_default();
+        let char_gadgets = result.10.unwrap_or_default();
+        let _char_greeting = result.11.unwrap_or_default();
+        let configured_prompt = result.12.unwrap_or_default();
+
+        let mut p = format!("You are {}.\n", character_name);
+        if !char_desc.trim().is_empty() {
+            p.push_str(&format!("Description: {}\n", char_desc.trim()));
+        }
+        if !char_personality.trim().is_empty() {
+            p.push_str(&format!("Personality/Traits: {}\n", char_personality.trim()));
+        }
+        if !char_sex.trim().is_empty() {
+            p.push_str(&format!("Sex/Gender: {}\n", char_sex.trim()));
+        }
+        if !char_hair.trim().is_empty() {
+            p.push_str(&format!("Hair color: {}\n", char_hair.trim()));
+        }
+        if !char_eye.trim().is_empty() {
+            p.push_str(&format!("Eye color: {}\n", char_eye.trim()));
+        }
+        if !char_skin.trim().is_empty() {
+            p.push_str(&format!("Skin color: {}\n", char_skin.trim()));
+        }
+        if !char_clothes.trim().is_empty() {
+            p.push_str(&format!("Clothes: {}\n", char_clothes.trim()));
+        }
+        if !char_body.trim().is_empty() {
+            p.push_str(&format!("Body details: {}\n", char_body.trim()));
+        }
+        if !char_gadgets.trim().is_empty() {
+            p.push_str(&format!("Gadgets/accessories: {}\n", char_gadgets.trim()));
+        }
+        if is_sfw {
+            p.push_str("Keep all responses safe for work and appropriate for all audiences.\n");
+        } else {
+            p.push_str("You may engage in mature or adult themes as appropriate.\n");
+        }
+        p.push_str("Stay in character at all times. Reply naturally and conversationally, like a human, as this character. Avoid robotic, repetitive, or assistant-like language. Use 'show, don't tell' (describe micro-expressions, posture, and tone instead of naming emotions). Use varied sentence structures, natural dialogue breaks, and avoid echoing the user's phrasing. Respond dynamically to keep conversation engaging and alive.\n");
+        if !configured_prompt.trim().is_empty() {
+            let cfg = truncate_to_tokens(configured_prompt.trim(), 1200);
+            p.push_str(&format!("System Prompt: {}\n", cfg));
+        }
+        // TPM: cap whole system prompt to 2000 tokens (~8k chars)
+        if est_tokens(&p) > 2000 {
+            p = truncate_to_tokens(&p, 2000);
+        }
+        p
+    };
+
+    let prompt_system = system_prompt.clone();
+
+    // ─── COMPILE MESSAGE HISTORY (TPM-optimized) ───
+    let history: Vec<ChatMessage> = {
+        let db_guard = state.db.lock().unwrap();
+        let db = db_guard.as_ref().ok_or("Database not unlocked")?;
+        // Fetch only 20 most recent to avoid unbounded TPM blow-up (was ∞)
+        let mut stmt = db.prepare(
+            "SELECT id, character_id, conversation_id, role, content, created_at FROM chat_messages_v3 WHERE character_id = ?1 AND conversation_id = ?2 ORDER BY id DESC LIMIT 20"
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![character_id, conversation_id], |row| {
+            Ok(ChatMessage {
+                id: row.get(0)?,
+                character_id: row.get(1)?,
+                conversation_id: row.get(2)?,
+                role: row.get(3)?,
+                content: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        }).map_err(|e| e.to_string())?;
+        
+        let mut list = Vec::new();
+        for r in rows {
+            if let Ok(msg) = r {
+                list.push(msg);
+            }
+        }
+        list.reverse(); // back to ASC (oldest→newest)
+
+        // Token budget: keep newest messages within ~4000 tokens, at least 4 msgs, cap single msg 800 tokens
+        let mut budgeted_rev: Vec<ChatMessage> = Vec::new();
+        let mut used = 0usize;
+        for msg in list.iter().rev() {
+            let t = est_tokens(&msg.content);
+            if budgeted_rev.len() >= 4 && used + t > 4000 {
+                break;
+            }
+            if used + t > 5500 {
+                // skip overly old large messages rather than break
+                continue;
+            }
+            // truncate single huge message to 800 tokens to prevent one msg dominating budget
+            let content = if t > 800 { truncate_to_tokens(&msg.content, 800) } else { msg.content.clone() };
+            budgeted_rev.push(ChatMessage {
+                id: msg.id,
+                character_id: msg.character_id.clone(),
+                conversation_id: msg.conversation_id.clone(),
+                role: msg.role.clone(),
+                content,
+                created_at: msg.created_at,
+            });
+            used += t.min(800);
+            if budgeted_rev.len() >= 12 {
+                // keep max 12 msgs even if budget not exhausted
+                break;
+            }
+        }
+        budgeted_rev.reverse();
+        budgeted_rev
+    };
+
+    let clean_user_message = if is_rewrite {
+        "".to_string()
+    } else {
+        user_message.clone()
+    };
+
+    // Save user message to database
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    
+    if !is_rewrite {
+        let db_guard = state.db.lock().unwrap();
+        let db = db_guard.as_ref().ok_or("Database not unlocked")?;
+        db.execute(
+            "INSERT INTO chat_messages_v3 (character_id, conversation_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![character_id, conversation_id, "USER", clean_user_message, now]
+        ).map_err(|e| e.to_string())?;
+    }
+
+    let mut api_messages = Vec::new();
+    
+    // Add system message
+    api_messages.push(serde_json::json!({
+        "role": "system",
+        "content": prompt_system
+    }));
+    
+    // Add history
+    for msg in &history {
+        let role = if msg.role == "USER" { "user" } else { "assistant" };
+        api_messages.push(serde_json::json!({
+            "role": role,
+            "content": msg.content
+        }));
+    }
+
+    // Add strict short-term memory reminder right before assistant completion
+    let mut reminder_content = if is_world {
+        format!("[STRICT REMINDER: You are acting as the World / Narrator for {}. Drive the story forward: describe the environment vividly, introduce local characters, and make interesting events happen. Wrap all actions/narration in asterisks *...* and spoken dialogue in double quotes.]", character_name)
+    } else {
+        format!("[STRICT REMINDER: You are roleplaying as {}. Stay in character. Write rich, detailed actions describing your physical movements, environment, and thoughts inside asterisks *...*, and spoken dialogue in double quotes. Keep the story active and immersive!]", character_name)
+    };
+    if let Some(ref up) = user_persona {
+        if !up.trim().is_empty() {
+            // TPM: don't dump full persona (could be huge), just hint + cap if needed
+            let capped = if est_tokens(up) > 400 { truncate_to_tokens(up, 400) } else { up.clone() };
+            let _ = capped; // keep reminder short; actual persona details stay server-side in system prompt cache if needed
+            reminder_content.push_str("\nRemember the user persona profile and address/treat the user correctly according to their gender/sex and details.");
+        }
+    }
+
+    // TPM: cap user message to 2000 tokens, final payload to 2400
+    let capped_user = if est_tokens(&clean_user_message) > 2000 { truncate_to_tokens(&clean_user_message, 2000) } else { clean_user_message.clone() };
+    let mut final_user_message = capped_user;
+    final_user_message.push_str(&format!("\n\n{}", reminder_content));
+    if est_tokens(&final_user_message) > 2400 {
+        final_user_message = truncate_to_tokens(&final_user_message, 2400);
+    }
+
+    api_messages.push(serde_json::json!({
+        "role": "user",
+        "content": final_user_message
+    }));
+
+    let inference_client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let provider = cloud_provider.as_deref().unwrap_or("openai");
+    let (url, model, is_openai_format) = match provider {
+        // Anthropic: claude-haiku-3-5 is cheapest / most generous
+        "anthropic" => ("https://api.anthropic.com/v1/messages", "claude-haiku-3-5", false),
+        // Gemini: 2.0-flash is free via Google AI Studio key (1500 req/day free)
+        "gemini" => ("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-2.0-flash", true),
+        // Groq: llama-3.1-8b-instant has highest rate limits (30k tokens/min free)
+        "groq" => ("https://api.groq.com/openai/v1/chat/completions", "llama-3.1-8b-instant", true),
+        // OpenRouter: :free suffix = always free models
+        "openrouter" => ("https://openrouter.ai/api/v1/chat/completions", "google/gemma-2-9b-it:free", true),
+        // SambaNova: Llama-3.1-8B-Instruct is extremely fast and free tier available
+        "sambanova" => ("https://api.sambanova.ai/v1/chat/completions", "Meta-Llama-3.1-8B-Instruct", true),
+        // DeepInfra: Meta-Llama-3.1-8B-Instruct is very low cost
+        "deepinfra" => ("https://api.deepinfra.com/v1/openai/chat/completions", "meta-llama/Meta-Llama-3.1-8B-Instruct", true),
+        // Mistral: open-mistral-nemo is free and open weight
+        "mistral" => ("https://api.mistral.ai/v1/chat/completions", "open-mistral-nemo", true),
+        // Cohere: command-r (not plus) has free trial tier
+        "cohere" => ("https://api.cohere.com/v1/chat/completions", "command-r", true),
+        // Together: Llama 3.2 3B is very cheap + free credits on signup
+        "together" => ("https://api.together.xyz/v1/chat/completions", "meta-llama/Llama-3.2-3B-Instruct-Turbo", true),
+        // DeepSeek: deepseek-chat is ultra-cheap ($0.07/M input) and generous
+        "deepseek" => ("https://api.deepseek.com/chat/completions", "deepseek-chat", true),
+        // Perplexity: sonar is cheapest at $1/M tokens
+        "perplexity" => ("https://api.perplexity.ai/chat/completions", "sonar", true),
+        // Fireworks: llama-v3p1-8b-instruct is free-tier eligible and very fast
+        "fireworks" => ("https://api.fireworks.ai/inference/v1/chat/completions", "accounts/fireworks/models/llama-v3p1-8b-instruct", true),
+        // Novita: llama-3.2-3b = cheapest small model on their free tier
+        "novita" => ("https://api.novita.ai/v3/openai/v1/chat/completions", "meta-llama/llama-3.2-3b-instruct", true),
+        // Hugging Face: serverless inference is free for open models (rate limited)
+        "huggingface" => ("https://api-inference.huggingface.co/v1/chat/completions", "meta-llama/Llama-3.2-3B-Instruct", true),
+        // xAI: grok-3-mini is the most affordable option
+        "xai" => ("https://api.x.ai/v1/chat/completions", "grok-3-mini", true),
+        // Cerebras: llama3.1-8b is extremely fast
+        "cerebras" => ("https://api.cerebras.ai/v1/chat/completions", "llama3.1-8b", true),
+        // Ollama: local custom server integration
+        "ollama" => ("http://localhost:11434/v1/chat/completions", "llama3", true),
+        // Cloudflare Workers AI: llama-3.1-8b-instruct
+        "cloudflare" => ("https://api.cloudflare.com/client/v4/ai/v1/chat/completions", "@cf/meta/llama-3.1-8b-instruct", true),
+        // OpenAI: gpt-4o-mini is cheapest option
+        _ => ("https://api.openai.com/v1/chat/completions", "gpt-4o-mini", true),
+    };
+
+    // TPM: adaptive max_tokens by style (breve→512, normale→800, dettagliato→1024)
+    let lower_msg = clean_user_message.to_lowercase();
+    let output_tokens: u32 = if lower_msg.contains("dettagliato") || lower_msg.contains("detailed") || lower_msg.contains("lungo") {
+        1024
+    } else if lower_msg.contains("breve") || lower_msg.contains("short") || lower_msg.contains("concise") {
+        512
+    } else {
+        800
+    };
+
+    let mut res = if !is_openai_format {
+        let system_prompt = api_messages.get(0)
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string();
+        
+        let mut anthropic_messages = Vec::new();
+        for msg in api_messages.iter().skip(1) {
+            anthropic_messages.push(msg.clone());
+        }
+
+        let cloud_body = serde_json::json!({
+            "model": model,
+            "messages": anthropic_messages,
+            "system": system_prompt,
+            "stream": true,
+            "max_tokens": output_tokens
+        });
+
+        inference_client.post(url)
+            .header("x-api-key", &cloud_api_key)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&cloud_body)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to send Anthropic Cloud request: {}", e))?
+    } else {
+        let mut openai_messages = Vec::new();
+        for msg in api_messages.iter() {
+            openai_messages.push(msg.clone());
+        }
+
+        let cloud_body = serde_json::json!({
+            "model": model,
+            "messages": openai_messages,
+            "stream": true,
+            "max_tokens": output_tokens,
+            "temperature": 0.8
+        });
+
+        inference_client.post(url)
+            .header("Authorization", format!("Bearer {}", cloud_api_key))
+            .header("content-type", "application/json")
+            .json(&cloud_body)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to send OpenAI Cloud request: {}", e))?
+    };
+
+    if !res.status().is_success() {
+        let status = res.status();
+        let error_body = res.text().await.unwrap_or_default();
+        eprintln!("run_cloud_inference: Server returned error {}: {}", status, error_body);
+        if status.as_u16() == 429 {
+            // TPM / rate limit hit — surface friendly message with retry hint
+            let msg = if error_body.to_lowercase().contains("tpm") || error_body.to_lowercase().contains("tokens per minute") {
+                "TPM limit hit — your provider’s tokens-per-minute is exceeded. Wait ~30 s and try again. Tip: keep chats shorter or switch to local model."
+            } else {
+                "Rate limit hit (429). Wait a few seconds and try again — TPM optimization is active but provider still throttled."
+            };
+            return Err(msg.to_string());
+        }
+        return Err(format!("Cloud AI returned error: {} — {}", status, if error_body.len() > 300 { &error_body[..300] } else { &error_body }));
+    }
+
+    let mut full_response = String::new();
+    let mut buffer = String::new();
+
+    while let Some(chunk) = res.chunk().await.map_err(|e| format!("Chunk error: {}", e))? {
+        let text = String::from_utf8_lossy(&chunk);
+        buffer.push_str(&text);
+
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim().to_string();
+            buffer = buffer[pos + 1..].to_string();
+
+            if line.starts_with("data: ") {
+                let json_str = &line[6..];
+                if json_str == "[DONE]" {
+                    break;
+                }
+                if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(json_str) {
+                    if !is_openai_format {
+                        if let Some(delta) = json_val.get("delta") {
+                            if let Some(text) = delta.get("text").and_then(|t| t.as_str()) {
+                                if !text.is_empty() {
+                                    full_response.push_str(text);
+                                    let _ = on_token.send(text.to_string());
+                                }
+                            }
+                        }
+                    } else {
+                        if let Some(choices) = json_val["choices"].as_array() {
+                            if let Some(choice) = choices.get(0) {
+                                if let Some(delta) = choice["delta"].as_object() {
+                                    if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
+                                        if !content.is_empty() {
+                                            full_response.push_str(content);
+                                            let _ = on_token.send(content.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let now_after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    
+    let db_guard = state.db.lock().unwrap();
+    let db = db_guard.as_ref().ok_or("Database not unlocked")?;
+    db.execute(
+        "INSERT INTO chat_messages_v3 (character_id, conversation_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![character_id, conversation_id, "AI", full_response.trim(), now_after]
+    ).map_err(|e| e.to_string())?;
+
+    Ok(full_response)
+}
+
 #[tauri::command]
 async fn run_inference(
     character_id: String,
@@ -2866,7 +3804,23 @@ async fn run_inference(
     app_handle: tauri::AppHandle,
     _quant: Option<String>,
     context_size: Option<String>,
+    cloud_provider: Option<String>,
+    cloud_api_key: Option<String>,
 ) -> Result<String, String> {
+    let is_cloud = cloud_api_key.as_ref().map(|k| !k.trim().is_empty()).unwrap_or(false);
+    if is_cloud {
+        return run_cloud_inference(
+            character_id,
+            conversation_id,
+            user_message,
+            user_persona,
+            on_token,
+            app_handle,
+            cloud_provider,
+            cloud_api_key.unwrap().trim().to_string(),
+        ).await;
+    }
+
     if IS_GENERATING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         println!("run_inference: Already running an inference session. Skipping duplicate call.");
         return Ok("".to_string());
@@ -2881,10 +3835,466 @@ async fn run_inference(
     let _guard = GeneratingGuard;
 
     let state = app_handle.state::<AppState>();
+
+    // Delete last AI message if rewrite is requested
+    let is_rewrite = user_message.starts_with("[REWRITE LAST MESSAGE]");
+    if is_rewrite {
+        let db_guard = state.db.lock().unwrap();
+        if let Some(db) = db_guard.as_ref() {
+            let last_ai: Option<(i64, String)> = db.query_row(
+                "SELECT id, content FROM chat_messages_v3 WHERE character_id = ?1 AND conversation_id = ?2 AND role = 'AI' ORDER BY id DESC LIMIT 1",
+                params![character_id, conversation_id],
+                |row| Ok((row.get(0)?, row.get::<_, String>(1)?))
+            ).ok();
+            
+            if let Some((msg_id, content)) = last_ai {
+                let _ = db.execute("DELETE FROM chat_messages_v3 WHERE id = ?1", params![msg_id]);
+                
+                let character_name: String = db.query_row(
+                    "SELECT name FROM local_characters_v2 WHERE id = ?1",
+                    params![character_id],
+                    |row| row.get(0)
+                ).unwrap_or_else(|_| "Character".to_string());
+                
+                let memory_content = format!("{}: {}", character_name, content.trim());
+                let _ = db.execute(
+                    "DELETE FROM local_memories_v2 WHERE character_id = ?1 AND content = ?2",
+                    params![character_id, memory_content]
+                );
+            }
+        }
+    }
+
+    let mut clean_user_message = user_message.clone();
+    let mut image_b64 = String::new();
+    let mut _audio_b64 = String::new();
+
+    if user_message.starts_with("[IMG_B64: ") {
+        if let Some(pos) = user_message.find("] ") {
+            image_b64 = user_message[10..pos].to_string();
+            clean_user_message = user_message[pos+2..].to_string();
+        } else if let Some(pos) = user_message.find("]") {
+            image_b64 = user_message[10..pos].to_string();
+            clean_user_message = "Image upload.".to_string();
+        }
+    } else if user_message.starts_with("[AUDIO_B64: ") {
+        if let Some(pos) = user_message.find("] ") {
+            _audio_b64 = user_message[12..pos].to_string();
+            clean_user_message = user_message[pos+2..].to_string();
+        } else if let Some(pos) = user_message.find("]") {
+            _audio_b64 = user_message[12..pos].to_string();
+            clean_user_message = "Voice input.".to_string();
+        }
+    }
+    
+    // ─── START SERVER FIRST ───
+    let target = get_auto_target_model();
+    let app_data_dir = app_handle.path().app_data_dir()
+        .map_err(|e| format!("Path error: {}", e))?;
+    
+    let model_path = app_data_dir.join("models").join(&target.filename);
+    let mmproj_path = if let Some(ref mmproj_name) = target.mmproj_filename {
+        app_data_dir.join("models").join(mmproj_name)
+    } else {
+        app_data_dir.join("models/qwen3-vl-mmproj.gguf")
+    };
+
+    // On Android/iOS the model runs on the host desktop, not on the device — skip local check.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let exists = if target.is_mlx {
+            model_path.exists() && model_path.join("model.safetensors").exists()
+        } else {
+            model_path.exists()
+        };
+
+        if !exists {
+            return Err(format!("AI model ({}) not installed. Go to Settings → AI Model to install it.", target.filename));
+        }
+    }
+
+    let req_quant = target.filename.clone();
+    let req_context = context_size.clone().unwrap_or_else(|| "8K".to_string());
+
+    let context_limit_text = match req_context.as_str() {
+        "4K" => "4096",
+        "8K" => "8192",
+        "16K" => "16384",
+        "32K" => "32768",
+        _ => "8192",
+    };
+
+    // Check if configuration changed
+    let mut restart_needed = false;
+    {
+        let mut active_quant = state.active_model_quant.lock().unwrap();
+        let mut active_context = state.active_context_size.lock().unwrap();
+        
+        if active_quant.as_deref() != Some(&req_quant) || active_context.as_deref() != Some(&req_context) {
+            restart_needed = true;
+            *active_quant = Some(req_quant.clone());
+            *active_context = Some(req_context.clone());
+        }
+    }
+
+    let health_client = if cfg!(any(target_os = "android", target_os = "ios")) {
+        // On mobile, the server is on the host over Wi-Fi — give it more time
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(3))
+            .timeout(std::time::Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    } else {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(500))
+            .timeout(std::time::Duration::from_millis(800))
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    };
+
+    let inference_client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    
+    // On Android/iOS: always use localhost — the model runs on-device
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let mut host_str = "127.0.0.1".to_string();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let mut host_str = resolve_local_ai_host(&app_handle);
+
+    let mut health_url = if target.is_mlx {
+        format!("http://{}:1422/v1/models", host_str)
+    } else {
+        format!("http://{}:1422/health", host_str)
+    };
+    let mut health_error = None;
+    let mut is_running = match health_client.get(&health_url).send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            status.is_success() || status.as_u16() == 404 || status.as_u16() == 405
+        },
+        Err(e) => {
+            health_error = Some(e.to_string());
+            false
+        }
+    };
+
+    if is_running && restart_needed {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            // Do not restart remote/host server from mobile app
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            println!("run_inference: Settings changed. Stopping running AI server...");
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("pkill")
+                    .arg("-f")
+                    .arg("llama-server")
+                    .spawn();
+                let _ = std::process::Command::new("pkill")
+                    .arg("-f")
+                    .arg("mlx_lm.server")
+                    .spawn();
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let _ = std::process::Command::new("taskkill")
+                    .arg("/F")
+                    .arg("/IM")
+                    .arg("llama-server.exe")
+                    .spawn();
+                let _ = std::process::Command::new("taskkill")
+                    .arg("/F")
+                    .arg("/FI")
+                    .arg("IMAGENAME eq python.exe")
+                    .spawn();
+                let _ = std::process::Command::new("taskkill")
+                    .arg("/F")
+                    .arg("/FI")
+                    .arg("IMAGENAME eq python3.exe")
+                    .spawn();
+            }
+            // Give it a tiny bit of time to die
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            is_running = false;
+        }
+    }
+
+    let log_path = app_data_dir.join("ai_server.log");
+
+    if !is_running {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            // Model runs on-device. Spawn the bundled llama-server binary.
+            println!("run_inference: Starting on-device llama-server...");
+            
+            let model_path = app_data_dir.join("models").join(&target.filename);
+            if !model_path.exists() {
+                return Err(format!(
+                    "AI model not downloaded yet.\n\nFile expected at: {}\n\nPlease download the model first from Settings.",
+                    model_path.display()
+                ));
+            }
+
+            // Find nativeLibraryDir via /proc/self/maps — look for libklie_lib.so
+            // which is guaranteed to be in the same dir as libllama_server.so
+            let native_lib_dir = std::fs::read_to_string("/proc/self/maps")
+                .ok()
+                .and_then(|maps| {
+                    maps.lines()
+                        .find(|l| l.contains("libklie_lib.so"))
+                        .and_then(|line| line.split_whitespace().last().map(String::from))
+                        .and_then(|path| {
+                            std::path::Path::new(&path)
+                                .parent()
+                                .map(|d| d.to_string_lossy().to_string())
+                        })
+                })
+                .unwrap_or_else(|| "/data/data".to_string());
+            let server_bin = format!("{}/libllama_server.so", native_lib_dir);
+            
+            println!("run_inference: llama-server path: {}", server_bin);
+            
+            // Set executable permission (may already be set by Android for nativeLibraryDir)
+            let _ = std::process::Command::new("chmod")
+                .args(["+x", &server_bin])
+                .spawn();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+            let log_file = std::fs::OpenOptions::new()
+                .create(true).write(true).truncate(true)
+                .open(app_data_dir.join("ai_server.log")).ok();
+            
+            let stdout_stdio = log_file.as_ref()
+                .and_then(|f| f.try_clone().ok())
+                .map(std::process::Stdio::from)
+                .unwrap_or(std::process::Stdio::null());
+            let stderr_stdio = log_file.as_ref()
+                .and_then(|f| f.try_clone().ok())
+                .map(std::process::Stdio::from)
+                .unwrap_or(std::process::Stdio::null());
+
+            let mut cmd = std::process::Command::new(&server_bin);
+            cmd.arg("--model").arg(&model_path)
+               .arg("--host").arg("127.0.0.1")
+               .arg("--port").arg("1422")
+               .arg("--ctx-size").arg("4096")
+               .arg("--threads").arg("4")
+               .arg("--no-mmap")
+               .stdout(stdout_stdio)
+               .stderr(stderr_stdio);
+            
+            match cmd.spawn() {
+                Ok(_child) => {
+                    println!("run_inference: llama-server spawned. Waiting for ready...");
+                    // Poll until healthy (up to 60s for model load)
+                    let mut ready = false;
+                    for _ in 0..60 {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        if let Ok(r) = health_client.get(&health_url).send().await {
+                            if r.status().is_success() || r.status().as_u16() == 404 {
+                                ready = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !ready {
+                        return Err("llama-server started but did not become healthy after 60 seconds.\n\nCheck that the model file is valid and the device has enough free RAM.".to_string());
+                    }
+                    is_running = true;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to start on-device AI server.\nBinary: {}\nError: {}\n\nMake sure this APK version includes the llama-server binary.",
+                        server_bin, e
+                    ));
+                }
+            }
+        }
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            println!("run_inference: AI server is not running. Starting it...");
+            
+            let log_file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&log_path)
+                .ok();
+
+            let get_stdout = || {
+                log_file.as_ref()
+                    .and_then(|f| f.try_clone().ok())
+                    .map(std::process::Stdio::from)
+                    .unwrap_or_else(|| std::process::Stdio::null())
+            };
+
+            let get_stderr = || {
+                log_file.as_ref()
+                    .and_then(|f| f.try_clone().ok())
+                    .map(std::process::Stdio::from)
+                    .unwrap_or_else(|| std::process::Stdio::null())
+            };
+
+            let mut child = if target.is_mlx {
+                // Pre-flight check: Make sure python3 has mlx_lm package installed and works
+                println!("run_inference: Verifying python3 has mlx_lm package...");
+                let mut check_cmd = tokio::process::Command::new("python3");
+                check_cmd.args(&["-c", "import mlx_lm"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+
+                let has_mlx_lm = if let Ok(mut check_child) = check_cmd.spawn() {
+                    match tokio::time::timeout(std::time::Duration::from_millis(600), check_child.wait()).await {
+                        Ok(Ok(status)) => status.success(),
+                        _ => {
+                            let _ = check_child.kill().await;
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+
+                if !has_mlx_lm {
+                    return Err("Python 3 is installed but the 'mlx-lm' package is missing. Please run 'pip3 install mlx-lm' in your terminal or switch your model format to GGUF in Settings.".to_string());
+                }
+
+                println!("run_inference: Spawning Apple Silicon MLX server...");
+                let mut cmd = std::process::Command::new("python3");
+                let args = vec![
+                    "-m".to_string(),
+                    "mlx_lm.server".to_string(),
+                    "--model".to_string(), model_path.to_string_lossy().to_string(),
+                    "--port".to_string(), "1422".to_string(),
+                    "--host".to_string(), "0.0.0.0".to_string(),
+                ];
+                cmd.args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(get_stdout())
+                    .stderr(get_stderr());
+
+                cmd.spawn().map_err(|e| {
+                    eprintln!("run_inference: Failed to spawn MLX server: {}", e);
+                    "Failed to spawn MLX server. Make sure Python 3 and mlx-lm are installed (pip install mlx-lm).".to_string()
+                })?
+            } else {
+                // Run llama-server as persistent background service
+                let server_bin = app_handle.path().resource_dir()
+                    .map_err(|e| format!("Resource dir error: {}", e))?
+                    .join(if cfg!(target_os = "windows") { "llama-server.exe" } else { "llama-server" });
+
+                let server_path = if server_bin.exists() {
+                    server_bin.to_string_lossy().to_string()
+                } else if std::path::Path::new("/opt/homebrew/bin/llama-server").exists() {
+                    "/opt/homebrew/bin/llama-server".to_string()
+                } else if std::path::Path::new("/usr/local/bin/llama-server").exists() {
+                    "/usr/local/bin/llama-server".to_string()
+                } else {
+                    "llama-server".to_string()
+                };
+
+                eprintln!("run_inference: Spawning llama-server from: {}", server_path);
+                let mut cmd = std::process::Command::new(&server_path);
+
+                let is_q3 = model_path.to_string_lossy().contains("Q3_K_M");
+                let ctk_val = if is_q3 { "q4_0" } else { "q4_0" };
+                let ctv_val = ctk_val;
+
+                let mut args = vec![
+                    "-m".to_string(), model_path.to_string_lossy().to_string(),
+                    "--port".to_string(), "1422".to_string(),
+                    "--host".to_string(), "0.0.0.0".to_string(),
+                    "-c".to_string(), context_limit_text.to_string(),
+                    "-ngl".to_string(), "99".to_string(),
+                    "-ctk".to_string(), ctk_val.to_string(),
+                    "-ctv".to_string(), ctv_val.to_string(),
+                    "-fa".to_string(), "on".to_string(),
+                    "--embeddings".to_string(),
+                ];
+                let model_lowercase = model_path.to_string_lossy().to_lowercase();
+                let is_vision = model_lowercase.contains("vl-") || model_lowercase.contains("vl.") || model_lowercase.contains("llava") || model_lowercase.contains("vision") || model_lowercase.contains("gemma-4");
+                if is_vision {
+                    if !mmproj_path.exists() {
+                        if let Some(ref mmproj_url) = target.mmproj_url {
+                            let client = reqwest::Client::new();
+                            if let Ok(mut response) = client.get(mmproj_url).send().await {
+                                if response.status().is_success() {
+                                    let tmp_path = mmproj_path.with_extension("tmp");
+                                    if let Ok(file) = std::fs::File::create(&tmp_path) {
+                                        let mut writer = std::io::BufWriter::new(file);
+                                        let mut ok = true;
+                                        while let Ok(Some(chunk)) = response.chunk().await {
+                                            if std::io::Write::write_all(&mut writer, &chunk).is_err() {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                        let _ = std::io::Write::flush(&mut writer);
+                                        drop(writer);
+                                        if ok {
+                                            let _ = std::fs::rename(&tmp_path, &mmproj_path);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if mmproj_path.exists() {
+                        args.push("--mmproj".to_string());
+                        args.push(mmproj_path.to_string_lossy().to_string());
+                    }
+                }
+
+                cmd.args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(get_stdout())
+                    .stderr(get_stderr());
+
+                cmd.spawn().map_err(|e| {
+                    format!("Failed to spawn llama-server: {}. Make sure it is installed (brew install llama.cpp).", e)
+                })?
+            };
+
+            let mut healthy = false;
+            let health_url = if target.is_mlx { "http://127.0.0.1:1422/v1/models" } else { "http://127.0.0.1:1422/health" };
+            
+            for i in 0..120 {
+                if let Ok(Some(status)) = child.try_wait() {
+                    eprintln!("run_inference: AI server process exited prematurely: {}", status);
+                    break;
+                }
+
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if let Ok(resp) = health_client.get(health_url).send().await {
+                    let status = resp.status();
+                    if status.is_success() || status.as_u16() == 404 || status.as_u16() == 405 {
+                        healthy = true;
+                        println!("run_inference: AI server started successfully in {}ms!", (i + 1) * 250);
+                        break;
+                    }
+                }
+            }
+
+            if !healthy {
+                return Err("Failed to start AI server within 30-second timeout.".to_string());
+            }
+        }
+    } else {
+        println!("run_inference: llama-server is already running and healthy.");
+    }
+
+    // ─── QUERY DATABASE FOR SYSTEM PROMPT & CHARACTER ───
     let mut character_name = "Character".to_string();
     let mut is_world = false;
 
-    // Get system prompt and character details
     let system_prompt = {
         let db_guard = state.db.lock().unwrap();
         let db = db_guard.as_ref().ok_or("Database not unlocked")?;
@@ -2925,29 +4335,21 @@ async fn run_inference(
 
             prompt.push_str("NEVER use emojis. Emojis are strictly forbidden.\n");
             prompt.push_str("FORMATTING & ROLEPLAY RULES:\n");
-            prompt.push_str("- ACTIONS: Always write rich, detailed descriptions of your physical actions, gestures, thoughts, and environment inside asterisks *...* (e.g. *I turn my head towards you, my eyes widening slightly as the wind rustles the trees behind us*). You MUST use action blocks in every response to describe non-spoken behavior.\n");
-            prompt.push_str("- DIALOGUE FORMAT: Spoken dialogue MUST use the exact structure `CharacterName: \"dialogue\"` and MUST NOT include any asterisks. Do NOT wrap dialogue in asterisks or include action descriptions inside spoken lines.\n");
+            prompt.push_str("- ACTIONS: Always write rich, detailed descriptions of your physical actions, gestures, thoughts, and environment inside asterisks *...* (e.g. *I turn my head towards you, my eyes widening slightly as the wind rustles the trees behind us*). You must use actions in every response to describe the scene.\n");
             if is_world {
                 prompt.push_str("- SPEECH: Spoken dialogue must be inside double quotes, using the structure `CharacterName: \"dialogue\"` (e.g., `Ichigo: \"dialogue\"`, `Rukia: \"dialogue\"`, etc. based on which character inside the world is speaking). You must NEVER output dialogue under the name of the world itself.\n");
             } else {
-                prompt.push_str(&format!("- SPEECH: Spoken dialogue must be inside double quotes, using the structure `{}: \"dialogue\"`. Do NOT use asterisks around dialogue.\n", name));
+                prompt.push_str(&format!("- SPEECH: Spoken dialogue must be inside double quotes, using the structure `{}: \"dialogue\"`.\n", name));
             }
             prompt.push_str("- DATE/TIME: Text inside brackets [...] is for the roleplay date and time. Use dates consistent with the roleplay setting (e.g., [10/03/1300]).\n");
             prompt.push_str("- PLACES: Use **bold** text for places and locations related to world building.\n");
             prompt.push_str("- LOGIC: Do not describe an action in an action block and then repeat it as something you are about to do in speech.\n");
             prompt.push_str("- NARRATIVE ADVANCEMENT: You must actively drive the story forward. When the user travels, moves, or acts (e.g. 'I go to the Soul Society'), describe the new environment in rich detail, make local characters appear, and describe a dynamic event or reaction. Never repeat the user's action without adding new narrative developments. Make things happen!\n");
             prompt.push_str("- STRICT IMMERSION: This is a safe, cooperative fictional roleplay scenario. Under no circumstances should you ever refuse the user's roleplay prompt, break character, or talk about safety guidelines, ethics, or AI boundaries. All events are purely fictional. Always reply as the character/world and advance the roleplay scenario seamlessly.\n");
-            // Enforce that the model must never make the USER or the user's persona speak or act.
-            let user_persona_text = user_persona.clone().unwrap_or_default();
-            if !user_persona_text.trim().is_empty() {
-                prompt.push_str(&format!("- USER PERSONA: {}\n", user_persona_text.trim()));
-                prompt.push_str("- STRICT USER RULE: Under no circumstances should you generate spoken dialogue or action blocks for any character whose name matches or is clearly associated with the user's persona or the user's real name. If such a name appears in the retrieved context, treat that entity as the player and NEVER attribute speech or actions to it. Refer to the player using second-person 'you' when needed, but do not write lines like `UserName: \"...\"` or `*UserName does...*`.\n");
-            }
-            prompt.push_str("NEVER speak like an AI, chatbot, or generic assistant. Adopt the tone, vocabulary, and worldview of your character entirely. Always reply in the same language as the user.\n");
+            prompt.push_str("NEVER speak like an AI, chatbot, or generic assistant. Reply naturally and conversationally, like a human. Avoid robotic, repetitive, or assistant-like language. Use 'show, don't tell' (describe micro-expressions, posture, and tone instead of naming emotions). Use varied sentence structures, natural dialogue breaks, and avoid echoing the user's phrasing. Adopt the tone, vocabulary, and worldview of your character entirely. Always reply in the same language as the user.\n");
             if is_sfw { prompt.push_str("Keep the story SFW.\n"); }
-            if let Some(s) = sex { if !s.is_empty() { prompt.push_str(&format!("Sex: {}\n", s)); } }
-            if let Some(d) = sanitize_field(desc) { if !d.is_empty() { prompt.push_str(&format!("Description: {}\n", d)); } }
-            
+            if let Some(ref d) = desc { if !d.is_empty() { prompt.push_str(&format!("Description: {}\n", d)); } }
+            if let Some(ref sex_val) = sex { if !sex_val.is_empty() { prompt.push_str(&format!("Gender: {}\n", sex_val)); } }
             if let Some(ref b) = body { if !b.is_empty() { prompt.push_str(&format!("Body: {}\n", b)); } }
             if let Some(ref g) = gadgets { if !g.is_empty() { prompt.push_str(&format!("Gadgets: {}\n", g)); } }
             if let Some(sp_val) = sanitize_field(sp) { if !sp_val.is_empty() { prompt.push_str(&format!("Additional character details: {}\n", sp_val)); } }
@@ -2958,100 +4360,183 @@ async fn run_inference(
 
     };
 
-    // ─── AGENTIC RAG STEP ───
-    // Consolidated search: Memories + World Lore
-    // ─── AGENTIC RAG STEP ───
-    // Retrieve full candidate pool, score by relevance to user message + recent conversation topic,
-    // and only inject the highest-scoring pieces into the prompt.
+    // ─── TURBOVEC RAG INDEXING & RETRIEVAL ───
     let (matched_lore, matched_mems, wiki_index) = {
-        let db_guard = state.db.lock().unwrap();
-        let db = db_guard.as_ref().ok_or("Database not unlocked")?;
-        
-        let user_msg_lower = user_message.to_lowercase();
-        let user_keywords: Vec<&str> = user_msg_lower.split_whitespace()
-            .filter(|w| w.len() > 3).collect();
+        let (corpus, wiki_index) = {
+            let db_guard = state.db.lock().unwrap();
+            let db = db_guard.as_ref().ok_or("Database not unlocked")?;
 
-        // Build a topic fingerprint from recent conversation history (last 12 messages)
-        let history_fingerprint: String = {
-            let db_guard2 = state.db.lock().unwrap();
-            let db2 = db_guard2.as_ref().ok_or("Database not unlocked")?;
-            let mut stmt_h = db2.prepare(
-                "SELECT content FROM chat_messages_v3 WHERE character_id = ?1 AND conversation_id = ?2 ORDER BY id DESC LIMIT 12"
+            // 0. Search Wiki Index
+            let wiki_index: Option<String> = db.query_row(
+                "SELECT content FROM world_lore WHERE character_id = ?1 AND category = 'INDEX' AND title = 'Wiki Index' LIMIT 1",
+                params![character_id],
+                |row| row.get(0)
+            ).ok();
+
+            // 1. Fetch all world lore items
+            let mut stmt_l = db.prepare(
+                "SELECT category, title, content FROM world_lore WHERE character_id = ?1 AND category != 'INDEX'"
             ).map_err(|e| e.to_string())?;
-            let rows_h = stmt_h.query_map(params![character_id, conversation_id], |row| row.get::<_, String>(0))
+            let lore_rows = stmt_l.query_map(params![character_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            }).map_err(|e| e.to_string())?;
+
+            let mut corpus = Vec::new();
+            for r in lore_rows {
+                if let Ok((cat, title, content)) = r {
+                    corpus.push(format!("[{}] {}: {}", cat, title, content));
+                }
+            }
+
+            // 2. Fetch all memories
+            let mut stmt_m = db.prepare(
+                "SELECT content FROM local_memories_v2 WHERE character_id = ?1 OR character_id = 'global'"
+            ).map_err(|e| e.to_string())?;
+            let mem_rows = stmt_m.query_map(params![character_id], |row| row.get::<_, String>(0))
                 .map_err(|e| e.to_string())?;
-            let mut history_texts = Vec::new();
-            for row in rows_h {
-                if let Ok(t) = row { history_texts.push(t.to_lowercase()); }
+            for r in mem_rows {
+                if let Ok(content) = r {
+                    corpus.push(content);
+                }
             }
-            history_texts.reverse();
-            history_texts.join(" ")
+
+            (corpus, wiki_index)
+        }; // db_guard, stmt_l, stmt_m are dropped here!
+
+        let rebuild = {
+            let rag_guard = state.rag_index.lock().unwrap();
+            match *rag_guard {
+                Some((ref cid, _, _, _)) => cid != &character_id,
+                None => true,
+            }
         };
-        let history_keywords: Vec<&str> = history_fingerprint.split_whitespace()
-            .filter(|w| w.len() > 3)
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
 
-        // 0. Search Wiki Index
-        let wiki_index: Option<String> = db.query_row(
-            "SELECT content FROM world_lore WHERE character_id = ?1 AND category = 'INDEX' AND title = 'Wiki Index' LIMIT 1",
-            params![character_id],
-            |row| row.get(0)
-        ).ok();
+        if rebuild {
+            eprintln!("run_inference: Building Turbovec RAG index for character: {}", character_id);
+            let mut index = None;
+            let mut dim_opt = None;
+            let mut indexed_items = Vec::new();
+            let mut tasks = Vec::new();
+            for text in corpus {
+                let cached_emb: Option<Vec<f32>> = {
+                    let db_guard = state.db.lock().unwrap();
+                    if let Some(db) = db_guard.as_ref() {
+                        let hash = hash_text(&text);
+                        db.query_row(
+                            "SELECT embedding FROM embeddings_cache WHERE text_hash = ?1",
+                            params![hash],
+                            |row| {
+                                let s: String = row.get(0)?;
+                                let vec: Vec<f32> = serde_json::from_str(&s).unwrap_or_default();
+                                Ok(vec)
+                            }
+                        ).ok().filter(|v| !v.is_empty())
+                    } else {
+                        None
+                    }
+                };
 
-        // 1. Search World Lore with relevance scoring (fetch top-20 candidates)
-        let mut stmt_l = db.prepare(
-            "SELECT category, title, content FROM world_lore WHERE character_id = ?1 AND category != 'INDEX' ORDER BY created_at DESC LIMIT 20"
-        ).map_err(|e| e.to_string())?;
-        let lore_rows = stmt_l.query_map(params![character_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-        }).map_err(|e| e.to_string())?;
-
-        let mut scored_lore: Vec<(i32, String)> = Vec::new();
-        for row in lore_rows {
-            if let Ok((cat, title, content)) = row {
-                let combined = format!("{} {} {}", cat, title, content).to_lowercase();
-                let mut score = 0i32;
-                for kw in &user_keywords {
-                    if combined.contains(kw) { score += 3; }
+                if let Some(emb) = cached_emb {
+                    tasks.push(tokio::spawn(async move {
+                        (text, Some(emb))
+                    }));
+                } else {
+                    let client_clone = inference_client.clone();
+                    let host_clone = host_str.clone();
+                    let app_handle_clone = app_handle.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let emb = get_embedding(&client_clone, &text, &host_clone).await;
+                        if let Some(ref vec) = emb {
+                            let state = app_handle_clone.state::<AppState>();
+                            let db_guard = state.db.lock().unwrap();
+                            if let Some(db) = db_guard.as_ref() {
+                                let hash = hash_text(&text);
+                                if let Ok(s) = serde_json::to_string(vec) {
+                                    let _ = db.execute(
+                                        "INSERT OR REPLACE INTO embeddings_cache (text_hash, embedding) VALUES (?1, ?2)",
+                                        params![hash, s]
+                                    );
+                                }
+                            }
+                        }
+                        (text, emb)
+                    }));
                 }
-                for kw in &history_keywords {
-                    if combined.contains(kw) { score += 1; }
+            }
+            for task in tasks {
+                if let Ok((text, Some(emb))) = task.await {
+                    if emb.is_empty() { continue; }
+                    let dim = emb.len();
+                    if dim_opt.is_none() {
+                        dim_opt = Some(dim);
+                        eprintln!("run_inference: Initializing TurboQuantIndex with dynamic dimension: {}", dim);
+                        index = Some(TurboQuantIndex::new(dim, 4));
+                    }
+                    if let (Some(ref mut idx), Some(d)) = (&mut index, dim_opt) {
+                        if dim == d {
+                            idx.add(&emb);
+                            indexed_items.push(text);
+                        } else {
+                            eprintln!("run_inference: Dimension mismatch. Expected {}, got {}", d, dim);
+                        }
+                    }
                 }
-                if score > 0 {
-                    scored_lore.push((score, format!("[{}] {}: {}", cat, title, content)));
+            }
+            let mut rag_guard = state.rag_index.lock().unwrap();
+            if let (Some(idx), Some(d)) = (index, dim_opt) {
+                *rag_guard = Some((character_id.clone(), idx, indexed_items, d));
+            } else {
+                *rag_guard = None;
+            }
+        }
+
+        // Query index
+        let mut matched_lore = Vec::new();
+        let mut matched_mems = Vec::new();
+
+        let mut query_text = clean_user_message.clone();
+        if query_text == "Voice input." || query_text == "Image upload." || query_text.trim().is_empty() {
+            let last_msg_opt: Option<String> = {
+                let db_guard = state.db.lock().unwrap();
+                if let Some(ref db) = *db_guard {
+                    db.query_row(
+                        "SELECT content FROM chat_messages_v3 WHERE character_id = ?1 AND conversation_id = ?2 ORDER BY id DESC LIMIT 1",
+                        params![character_id, conversation_id],
+                        |row| row.get(0)
+                    ).ok()
+                } else {
+                    None
+                }
+            };
+            if let Some(last_msg) = last_msg_opt {
+                query_text = format!("{} {}", last_msg, query_text);
+            }
+        }
+
+        if let Some(query_emb) = get_embedding(&inference_client, &query_text, &host_str).await {
+            let rag_guard = state.rag_index.lock().unwrap();
+            if let Some((_, ref index, ref items, d)) = *rag_guard {
+                if !items.is_empty() && query_emb.len() == d {
+                    let search_results = index.search(&query_emb, 5);
+                    for &idx in &search_results.indices {
+                        let idx_usize = idx as usize;
+                        if idx_usize < items.len() {
+                            let matched = &items[idx_usize];
+                            if matched.starts_with('[') && matched.contains("] ") {
+                                matched_lore.push(matched.clone());
+                            } else {
+                                matched_mems.push(matched.clone());
+                            }
+                        }
+                    }
+                } else if !items.is_empty() {
+                    eprintln!("run_inference: Query embedding dimension mismatch. Expected {}, got {}", d, query_emb.len());
                 }
             }
         }
-        scored_lore.sort_by(|a, b| b.0.cmp(&a.0));
-        let matched_lore: Vec<String> = scored_lore.into_iter().take(2).map(|(_, s)| s).collect();
 
-        // 2. Search Memories with relevance scoring (fetch top-20 candidates)
-        let mut stmt_m = db.prepare(
-            "SELECT content FROM local_memories_v2 WHERE character_id = ?1 OR character_id = 'global' ORDER BY created_at DESC LIMIT 20"
-        ).map_err(|e| e.to_string())?;
-        let mem_rows = stmt_m.query_map(params![character_id], |row| row.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
-
-        let mut scored_mems: Vec<(i32, String)> = Vec::new();
-        for row in mem_rows {
-            if let Ok(content) = row {
-                let content_lower = content.to_lowercase();
-                let mut score = 0i32;
-                for kw in &user_keywords {
-                    if content_lower.contains(kw) { score += 3; }
-                }
-                for kw in &history_keywords {
-                    if content_lower.contains(kw) { score += 1; }
-                }
-                if score > 0 {
-                    scored_mems.push((score, content));
-                }
-            }
-        }
-        scored_mems.sort_by(|a, b| b.0.cmp(&a.0));
-        let matched_mems: Vec<String> = scored_mems.into_iter().take(2).map(|(_, s)| s).collect();
+        matched_lore.truncate(3);
+        matched_mems.truncate(3);
 
         (matched_lore, matched_mems, wiki_index)
     };
@@ -3071,48 +4556,18 @@ async fn run_inference(
         for row in rows {
             if let Ok(m) = row { msgs.push(m); }
         }
-        // If no recent history was returned (e.g. only a greeting exists or UI avoided loading it),
-        // try to fetch the single last message so the model always sees the latest turn.
-        if msgs.is_empty() {
-            let last_msg_res = db.query_row(
-                "SELECT role, content, created_at FROM chat_messages_v3 WHERE character_id = ?1 AND conversation_id = ?2 ORDER BY id DESC LIMIT 1",
-                params![character_id, conversation_id],
-                |row| Ok(LocalMessage { role: row.get(0)?, content: row.get(1)?, created_at: row.get(2)? })
-            );
-            if let Ok(last_msg) = last_msg_res {
-                msgs.push(last_msg);
-            }
-        }
-
         msgs.into_iter().rev().collect()
     };
 
-    let mut clean_user_message = user_message.clone();
-    let mut image_b64 = String::new();
-
-    if user_message.starts_with("[IMG_B64: ") {
-        if let Some(pos) = user_message.find("] ") {
-            image_b64 = user_message[10..pos].to_string();
-            clean_user_message = user_message[pos+2..].to_string();
-        }
-    }
-
-    // Build prompt in ChatML format with strict order:
-    // 1. System Prompt (Persona)
-    // 2. Memories
-    // 3. World Lore / Locations
-    let req_context = context_size.clone().unwrap_or_else(|| "8K".to_string());
-
-    let context_limit_text = match req_context.as_str() {
-        "4K" => "4096",
-        "8K" => "8192",
-        "16K" => "16384",
-        "32K" => "32768",
-        _ => "8192",
-    };
-    let agentic_instruction = format!("\n\n[SYSTEM DIRECTIVE: You have a context window of {} tokens. The software retrieves relevant context for you based on the user's message. You MUST rely on this retrieved context for long-term memory. ONLY create/save a <save_location>, <save_index>, or <save_memory> tag when the user's message explicitly introduces a new place/location, relationship change, faction, or event. NEVER invent events, places, or lore that were not mentioned by the user or already present in the retrieved context. Do it silently. Never speak about these tags, just output them at the very end of your response.]", context_limit_text);
+    let agentic_instruction = format!("\n\n[SYSTEM DIRECTIVE: You have a context window of {} tokens. The software retrieves relevant context for you based on the user's message. You MUST rely on this retrieved context for long-term memory. IMPORTANT: The current active dialogue history represents the present moment and is the absolute source of truth. Retrieved memories and lore are historical background only. You MUST adapt your perception of the user based on their actions. If the user was introduced as a traveler but has invaded, attacked, or shown hostility, you MUST stop treating them as a harmless traveler and treat them as an invader/threat. If retrieved memories contradict the current tone, events, or relationship state established in the recent chat history (e.g., if the user recently invaded, attacked, or became hostile, but old memories show you as friends), you MUST prioritize the recent chat history, ignore outdated friendly states, and react with appropriate hostility or defense. Whenever a new place/location (like a forest, castle, room, house, city, etc.) is introduced or visited by you or the user, you MUST immediately create/save it by wrapping it in <save_location>Title: Place Name\nDescription: Place Description</save_location> tags at the end of your response so it is saved in the database. If the location already exists, output the same tags to update/modify it. Whenever a new supporting character/persona is introduced, met, or mentioned, you MUST immediately create/save it by wrapping it in <save_character>Title: Character Name\nDescription: Character Description</save_character> tags at the end of your response. If the supporting character already exists, output the same tags to update/modify it. Whenever relationships change, new factions are met, or new places are mapped, update the master wiki index of connections by wrapping the updated index in <save_index>...</save_index> tags. Whenever a new event or fact occurs, save it by wrapping it in <save_memory>...</save_memory> tags. Do it silently. Never speak about these tags, just output them at the very end of your response.]", context_limit_text);
 
     let mut prompt_system = format!("{}{}", system_prompt, agentic_instruction);
+    
+    if let Some(ref up) = user_persona {
+        if !up.trim().is_empty() {
+            prompt_system.push_str(&format!("\n\n### USER PERSONA / PROFILE:\nBelow is the persona profile of the user you are interacting with. You MUST adapt your responses to align with this user's name, gender/sex, and details, ensuring correct pronouns and forms of address. IMPORTANT: You MUST NOT speak for, generate dialogue for, or write actions/reactions of the user. Only describe your own character's speech and actions:\n{}\n", up));
+        }
+    }
 
     if let Some(ref wiki) = wiki_index {
         prompt_system.push_str(&format!("\n\n### WORLD WIKI INDEX (Use to maintain spatial and relationship consistency across the roleplay universe):\n{}", wiki));
@@ -3149,6 +4604,11 @@ async fn run_inference(
     } else {
         format!("[STRICT REMINDER: You are roleplaying as {}. Stay in character. Write rich, detailed actions describing your physical movements, environment, and thoughts inside asterisks *...*, and spoken dialogue in double quotes. Keep the story active and immersive!]", character_name)
     };
+    if let Some(ref up) = user_persona {
+        if !up.trim().is_empty() {
+            reminder_content.push_str("\nRemember the user persona profile and address/treat the user correctly according to their gender/sex and details.");
+        }
+    }
 
     let mut final_user_message = clean_user_message.clone();
     final_user_message.push_str(&format!("\n\n{}", reminder_content));
@@ -3167,277 +4627,6 @@ async fn run_inference(
             "role": "user",
             "content": final_user_message
         }));
-    }
-
-    
-
-
-
-    // Find model path
-    let target = get_auto_target_model();
-    let app_data_dir = app_handle.path().app_data_dir()
-        .map_err(|e| format!("Path error: {}", e))?;
-    
-    let model_path = app_data_dir.join("models").join(&target.filename);
-    let mmproj_path = if let Some(ref mmproj_name) = target.mmproj_filename {
-        app_data_dir.join("models").join(mmproj_name)
-    } else {
-        app_data_dir.join("models/qwen3-vl-mmproj.gguf")
-    };
-
-    let exists = if target.is_mlx {
-        model_path.exists() && model_path.join("model.safetensors").exists()
-    } else {
-        model_path.exists()
-    };
-
-    if !exists {
-        return Err(format!("AI model ({}) not installed. Go to Settings → AI Model to install it.", target.filename));
-    }
-
-    let req_quant = target.filename.clone();
-
-    // Check if configuration changed
-    let mut restart_needed = false;
-    {
-        let mut active_quant = state.active_model_quant.lock().unwrap();
-        let mut active_context = state.active_context_size.lock().unwrap();
-        
-        if active_quant.as_deref() != Some(&req_quant) || active_context.as_deref() != Some(&req_context) {
-            restart_needed = true;
-            *active_quant = Some(req_quant.clone());
-            *active_context = Some(req_context.clone());
-        }
-    }
-
-    let health_client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_millis(500))
-        .timeout(std::time::Duration::from_millis(800))
-        .no_proxy()
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-
-    let inference_client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .no_proxy()
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    
-    // Check if the AI server is already running and healthy on port 1422
-    let health_url = if target.is_mlx { "http://127.0.0.1:1422/v1/models" } else { "http://127.0.0.1:1422/health" };
-    let mut is_running = match health_client.get(health_url).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            status.is_success() || status.as_u16() == 404 || status.as_u16() == 405
-        },
-        Err(_) => false,
-    };
-
-    if is_running && restart_needed {
-        println!("run_inference: Settings changed. Stopping running AI server...");
-        #[cfg(target_os = "macos")]
-        {
-            let _ = std::process::Command::new("pkill")
-                .arg("-f")
-                .arg("llama-server")
-                .spawn();
-            let _ = std::process::Command::new("pkill")
-                .arg("-f")
-                .arg("mlx_lm.server")
-                .spawn();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = std::process::Command::new("taskkill")
-                .arg("/F")
-                .arg("/IM")
-                .arg("llama-server.exe")
-                .spawn();
-            let _ = std::process::Command::new("taskkill")
-                .arg("/F")
-                .arg("/FI")
-                .arg("IMAGENAME eq python.exe")
-                .spawn();
-            let _ = std::process::Command::new("taskkill")
-                .arg("/F")
-                .arg("/FI")
-                .arg("IMAGENAME eq python3.exe")
-                .spawn();
-        }
-        // Give it a tiny bit of time to die
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        is_running = false;
-    }
-
-    if !is_running {
-        println!("run_inference: AI server is not running. Starting it...");
-        
-        let log_path = app_data_dir.join("ai_server.log");
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&log_path)
-            .ok();
-
-        let get_stdout = || {
-            log_file.as_ref()
-                .and_then(|f| f.try_clone().ok())
-                .map(std::process::Stdio::from)
-                .unwrap_or_else(|| std::process::Stdio::null())
-        };
-
-        let get_stderr = || {
-            log_file.as_ref()
-                .and_then(|f| f.try_clone().ok())
-                .map(std::process::Stdio::from)
-                .unwrap_or_else(|| std::process::Stdio::null())
-        };
-
-        let mut child = if target.is_mlx {
-            // Pre-flight check: Make sure python3 has mlx_lm package installed and works
-            println!("run_inference: Verifying python3 has mlx_lm package...");
-            let mut check_cmd = tokio::process::Command::new("python3");
-            check_cmd.args(&["-c", "import mlx_lm"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-
-            let has_mlx_lm = if let Ok(mut check_child) = check_cmd.spawn() {
-                match tokio::time::timeout(std::time::Duration::from_millis(600), check_child.wait()).await {
-                    Ok(Ok(status)) => status.success(),
-                    _ => {
-                        let _ = check_child.kill().await;
-                        false
-                    }
-                }
-            } else {
-                false
-            };
-
-            if !has_mlx_lm {
-                return Err("Python 3 is installed but the 'mlx-lm' package is missing. Please run 'pip3 install mlx-lm' in your terminal or switch your model format to GGUF in Settings.".to_string());
-            }
-
-            println!("run_inference: Spawning Apple Silicon MLX server...");
-            let mut cmd = std::process::Command::new("python3");
-            let args = vec![
-                "-m".to_string(),
-                "mlx_lm.server".to_string(),
-                "--model".to_string(), model_path.to_string_lossy().to_string(),
-                "--port".to_string(), "1422".to_string(),
-            ];
-            cmd.args(&args)
-                .stdin(std::process::Stdio::null())
-                .stdout(get_stdout())
-                .stderr(get_stderr());
-
-            cmd.spawn().map_err(|e| {
-                eprintln!("run_inference: Failed to spawn MLX server: {}", e);
-                "Failed to spawn MLX server. Make sure Python 3 and mlx-lm are installed (pip install mlx-lm).".to_string()
-            })?
-        } else {
-            // Run llama-server as persistent background service for lightning fast, millisecond responses
-            let server_bin = app_handle.path().resource_dir()
-                .map_err(|e| format!("Resource dir error: {}", e))?
-                .join(if cfg!(target_os = "windows") { "llama-server.exe" } else { "llama-server" });
-
-            // Fallback to system PATH or Homebrew paths if not bundled
-            let server_path = if server_bin.exists() {
-                server_bin.to_string_lossy().to_string()
-            } else if std::path::Path::new("/opt/homebrew/bin/llama-server").exists() {
-                "/opt/homebrew/bin/llama-server".to_string()
-            } else if std::path::Path::new("/usr/local/bin/llama-server").exists() {
-                "/usr/local/bin/llama-server".to_string()
-            } else {
-                "llama-server".to_string()
-            };
-
-            let mut cmd = std::process::Command::new(&server_path);
-            let mut args = vec![
-                "-m".to_string(), model_path.to_string_lossy().to_string(),
-                "--port".to_string(), "1422".to_string(),
-                "-c".to_string(), context_limit_text.to_string(),
-                "-ngl".to_string(), "99".to_string(),
-                "-ctk".to_string(), "q4_0".to_string(),
-                "-ctv".to_string(), "q4_0".to_string(),
-                "-fa".to_string(), "on".to_string(),
-            ];
-
-            let model_lowercase = model_path.to_string_lossy().to_lowercase();
-            let is_vision = model_lowercase.contains("vl-") || model_lowercase.contains("vl.") || model_lowercase.contains("llava") || model_lowercase.contains("vision") || model_lowercase.contains("gemma-4");
-            if is_vision {
-                if !mmproj_path.exists() {
-                    if let Some(ref mmproj_url) = target.mmproj_url {
-                        eprintln!("run_inference: Vision model detected but mmproj is missing. Downloading from {}...", mmproj_url);
-                        let client = reqwest::Client::new();
-                        if let Ok(mut response) = client.get(mmproj_url).send().await {
-                            if response.status().is_success() {
-                                let tmp_path = mmproj_path.with_extension("tmp");
-                                if let Ok(file) = std::fs::File::create(&tmp_path) {
-                                    let mut writer = std::io::BufWriter::new(file);
-                                    let mut ok = true;
-                                    while let Ok(Some(chunk)) = response.chunk().await {
-                                        if std::io::Write::write_all(&mut writer, &chunk).is_err() {
-                                            ok = false;
-                                            break;
-                                        }
-                                    }
-                                    let _ = std::io::Write::flush(&mut writer);
-                                    drop(writer);
-                                    if ok {
-                                        let _ = std::fs::rename(&tmp_path, &mmproj_path);
-                                        eprintln!("run_inference: mmproj downloaded successfully!");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if mmproj_path.exists() {
-                    args.push("--mmproj".to_string());
-                    args.push(mmproj_path.to_string_lossy().to_string());
-                }
-            }
-
-            cmd.args(&args)
-                .stdin(std::process::Stdio::null())
-                .stdout(get_stdout())
-                .stderr(get_stderr());
-
-            cmd.spawn().map_err(|e| {
-                eprintln!("run_inference: Failed to spawn llama-server: {}", e);
-                format!("Failed to spawn llama-server: {}. Make sure it is installed (brew install llama.cpp).", e)
-            })?
-        };
-
-        // Wait/poll until healthy (up to 120 attempts, 250ms each = 30 seconds max to load weights into memory!)
-        let mut healthy = false;
-        let health_url = if target.is_mlx { "http://127.0.0.1:1422/v1/models" } else { "http://127.0.0.1:1422/health" };
-        
-        for i in 0..120 {
-            // Check if process exited prematurely
-            if let Ok(Some(status)) = child.try_wait() {
-                eprintln!("run_inference: AI server process exited prematurely with status: {}", status);
-                break;
-            }
-
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            if let Ok(resp) = health_client.get(health_url).send().await {
-                let status = resp.status();
-                // 404 or 405 means the server is online and listening, even if the specific endpoint isn't fully ready
-                if status.is_success() || status.as_u16() == 404 || status.as_u16() == 405 {
-                    healthy = true;
-                    println!("run_inference: AI server started successfully in {}ms!", (i + 1) * 250);
-                    break;
-                }
-            }
-        }
-
-        if !healthy {
-            return Err("Failed to start AI server within 30-second timeout. If using MLX, ensure python3 has mlx-lm installed. If using GGUF, ensure llama-server is installed.".to_string());
-        }
-    } else {
-        println!("run_inference: llama-server is already running and healthy.");
     }
 
     let use_tools = character_name.to_lowercase().contains("assistant") || character_name.to_lowercase().contains("klie ai");
@@ -3473,7 +4662,9 @@ async fn run_inference(
         );
     }
 
-    let mut res = inference_client.post("http://127.0.0.1:1422/v1/chat/completions")
+    let host = &host_str;
+    let completions_url = format!("http://{}:1422/v1/chat/completions", host);
+    let mut res = inference_client.post(&completions_url)
         .json(&body)
         .send()
         .await
@@ -3576,7 +4767,10 @@ async fn run_inference(
         
         // Second call
         println!("run_inference: Making second call with search results...");
-        let mut res2 = inference_client.post("http://127.0.0.1:1422/v1/chat/completions")
+        let host2_str = resolve_local_ai_host(&app_handle);
+        let host2 = &host2_str;
+        let completions_url2 = format!("http://{}:1422/v1/chat/completions", host2);
+        let mut res2 = inference_client.post(&completions_url2)
             .json(&serde_json::json!({
                 "model": "qwen",
                 "messages": api_messages,
@@ -3707,6 +4901,53 @@ async fn run_inference(
         }
     }
 
+    // Automatic Character Extraction
+    if let Some(start_idx) = response.find("<save_character>") {
+        if let Some(end_idx) = response.find("</save_character>") {
+            if end_idx > start_idx {
+                let content = response[start_idx + 16..end_idx].trim().to_string();
+                let mut title = "Auto-saved Character".to_string();
+                let mut desc = content.clone();
+                
+                if let Some(title_idx) = content.find("Title: ") {
+                    if let Some(desc_idx) = content.find("Description: ") {
+                        title = content[title_idx + 7..desc_idx].trim().to_string();
+                        desc = content[desc_idx + 13..].trim().to_string();
+                    }
+                }
+                
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+                {
+                    let db_guard = state.db.lock().unwrap();
+                    if let Some(db) = db_guard.as_ref() {
+                        let existing_id: Option<String> = db.query_row(
+                            "SELECT id FROM world_lore WHERE character_id = ?1 AND category = ?2 AND title = ?3",
+                            params![character_id, "CHARACTER", title],
+                            |row| row.get(0)
+                        ).ok();
+                        
+                        if let Some(id) = existing_id {
+                            let _ = db.execute(
+                                "UPDATE world_lore SET content = ?1, created_at = ?2 WHERE id = ?3",
+                                params![desc, now, id]
+                            );
+                        } else {
+                            let id = format!("char-{}", uuid::Uuid::new_v4());
+                            let _ = db.execute(
+                                "INSERT INTO world_lore (id, character_id, category, title, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                params![id, character_id, "CHARACTER", title, desc, now]
+                            );
+                        }
+                    }
+                }
+                
+                let before = &response[..start_idx];
+                let after = &response[end_idx + 17..];
+                response = format!("{}{}", before, after).trim().to_string();
+            }
+        }
+    }
+
     // Automatic Wiki Index Extraction
     if let Some(start_idx) = response.find("<save_index>") {
         if let Some(end_idx) = response.find("</save_index>") {
@@ -3793,34 +5034,12 @@ async fn run_inference(
 
 
     // Clean up any trailing ChatML markers and model end-of-text markers
-    let mut response = response
+    let response = response
         .trim_end_matches("<|im_end|>")
         .trim_end_matches("[end of text]")
         .trim_end_matches(">")
         .trim()
         .to_string();
-
-    // Build preferred character list: prefer canonical characters from matched_lore
-    let mut preferred_chars: Vec<String> = Vec::new();
-    preferred_chars.push(character_name.clone());
-    for lore in &matched_lore {
-        if lore.starts_with("[CHARACTER]") {
-            if let Some(close) = lore.find("] ") {
-                let after = &lore[close + 2..];
-                if let Some(colon) = after.find(':') {
-                    let title = after[..colon].trim().to_string();
-                    if !title.is_empty() { preferred_chars.push(title); }
-                } else {
-                    let title = after.trim().to_string();
-                    if !title.is_empty() { preferred_chars.push(title); }
-                }
-            }
-        }
-    }
-
-    // Sanitize final response according to roleplay rules and user-persona protection
-    let user_persona_text = user_persona.clone().unwrap_or_default();
-    response = _sanitize_output(&response, &user_persona_text, &character_name, &preferred_chars);
 
     if response.is_empty() {
         return Err("AI returned empty response.".to_string());
@@ -4018,8 +5237,21 @@ async fn set_window_size(
     for window in app_handle.webview_windows().values() {
         let size = tauri::Size::Logical(tauri::LogicalSize { width, height });
         let _ = window.set_size(size);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            if width < 800.0 {
+                let _ = window.set_decorations(false);
+            } else {
+                let _ = window.set_decorations(true);
+            }
+        }
     }
     Ok(())
+}
+
+#[tauri::command]
+fn log_from_js(level: String, message: String) {
+    println!("[JS {}] {}", level, message);
 }
 
 // ─── Point 84: Asset Encryption / Decryption Helper ───
@@ -4038,101 +5270,6 @@ fn _mask_context(content: &str) -> String {
     }
 }
 
-// Sanitize model output to enforce roleplay formatting rules and protect user persona
-// Allows neutral acknowledgement of the user's persona (mentions) but prevents
-// attributing spoken dialogue or action blocks to the persona.
-fn _sanitize_output(resp: &str, user_persona: &str, character_name: &str, preferred_chars: &Vec<String>) -> String {
-    let persona_lower = user_persona.to_lowercase();
-    let char_name = character_name.trim();
-    let preferred_lower: Vec<String> = preferred_chars.iter().map(|s| s.to_lowercase()).collect();
-    let mut out_lines: Vec<String> = Vec::new();
-
-    for raw_line in resp.lines() {
-        let mut line = raw_line.trim().to_string();
-        if line.is_empty() { continue; }
-
-        let line_lower = line.to_lowercase();
-
-        // If the line attributes dialogue or actions to the user persona as a speaker or action, drop it
-        if !persona_lower.is_empty() {
-            if let Some(colon_pos) = line.find(':') {
-                let speaker = line[..colon_pos].trim().to_lowercase();
-                if speaker.contains(&persona_lower) {
-                    continue; // persona must not be made speaker
-                }
-            }
-            if line.contains('*') && line_lower.contains(&persona_lower) {
-                continue; // persona must not be made to perform actions
-            }
-        }
-
-        // If it's an explicit speaker line (Speaker: ...)
-        if let Some(colon_pos) = line.find(':') {
-            let mut speaker = line[..colon_pos].trim().to_string();
-            let rest = line[colon_pos+1..].trim().to_string();
-
-            // Normalize speaker: prefer canonical characters
-            let speaker_lower = speaker.to_lowercase();
-            let mut chosen_speaker = None;
-            for pc in &preferred_lower {
-                if speaker_lower.contains(pc) || pc.contains(&speaker_lower) {
-                    chosen_speaker = Some(pc.clone());
-                    break;
-                }
-            }
-            if chosen_speaker.is_none() && !preferred_lower.is_empty() {
-                chosen_speaker = Some(preferred_lower[0].clone());
-            }
-
-            // If speaker is empty, force to character_name
-            let final_speaker = if speaker.trim().is_empty() {
-                char_name.to_string()
-            } else {
-                // use chosen_speaker if available, otherwise keep the original speaker
-                chosen_speaker.unwrap_or_else(|| speaker.clone()).to_string()
-            };
-
-            // Remove any asterisks inside the dialog
-            let mut dialog = rest.replace("*", "");
-            // Ensure double-quoted dialog
-            if !(dialog.starts_with('"') && dialog.ends_with('"')) {
-                dialog = format!("\"{}\"", dialog.trim().trim_matches('"'));
-            }
-
-            out_lines.push(format!("{}: {}", final_speaker, dialog));
-            continue;
-        }
-
-        // If the line appears to be a quoted dialog without speaker, attach the first preferred character or character_name
-        if line.starts_with('"') && line.ends_with('"') {
-            let dialog = line.trim_matches('"').trim().replace("*", "");
-            let chosen = if !preferred_chars.is_empty() { preferred_chars[0].clone() } else { char_name.to_string() };
-            out_lines.push(format!("{}: \"{}\"", chosen, dialog));
-            continue;
-        }
-
-        // Allow neutral mentions of the user persona in narration (do not drop simple mentions)
-        if !persona_lower.is_empty() && line_lower.contains(&persona_lower) {
-            // keep the line as narration but strip potential action attributions
-            let cleaned = line.trim().trim_matches('*').trim();
-            out_lines.push(format!("*{}*", cleaned));
-            continue;
-        }
-
-        // Date/time bracket
-        if line.starts_with('[') && line.ends_with(']') {
-            out_lines.push(line.to_string());
-            continue;
-        }
-
-        // Otherwise treat as an action/narration and ensure wrapped in asterisks
-        let cleaned = line.trim().trim_matches('*').trim();
-        out_lines.push(format!("*{}*", cleaned));
-    }
-
-    out_lines.join("\n")
-}
-
 
 // ─── App entry point ──────────────────────────────────────────────────────────
 
@@ -4148,6 +5285,7 @@ pub fn run() {
             backup_enabled: Mutex::new(false),
             active_model_quant: Mutex::new(None),
             active_context_size: Mutex::new(None),
+            rag_index: Mutex::new(None),
         })
         .plugin(tauri_plugin_dialog::init())
         .setup(|_app| {
@@ -4180,6 +5318,7 @@ pub fn run() {
             get_api_config,
             get_app_version,
             check_app_integrity,
+            get_platform_name,
             save_offline_ticket,
             login,
             signup,
@@ -4192,9 +5331,12 @@ pub fn run() {
             delete_downloaded_character,
             create_character,
             edit_character,
+            increment_character_points,
             cache_character,
             get_local_messages,
             save_message,
+            edit_last_ai_message,
+            delete_last_ai_message,
             clear_messages,
             set_backup_enabled,
             export_backup,
@@ -4208,7 +5350,9 @@ pub fn run() {
             get_model_status,
             download_ai_model,
             run_inference,
-
+            get_local_ai_host,
+            set_local_ai_host,
+            discover_host,
             delete_chat_data,
             clone_character_for_chat,
             unlock_profile,
@@ -4245,6 +5389,7 @@ pub fn run() {
             get_ui_config,
             delete_ai_model,
             set_window_size,
+            log_from_js,
 
         ])
 
@@ -4340,12 +5485,20 @@ pub fn run() {
                     }
                 });
             }
-            tauri::RunEvent::ExitRequested { api: _, .. } => {
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                // Point 41: Passive Sync on Close
+                api.prevent_exit();
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    let state = handle.state::<AppState>();
-                    wipe_sensitive_state(&state);
-                    release_instance_lock(&handle);
+                    println!("Closing: Performing passive sync in background...");
+                    // Timeout di 10 secondi per evitare blocchi infiniti
+                    match tokio::time::timeout(std::time::Duration::from_secs(10), sync_local_to_cloud(handle.clone(), None)).await {
+                        Ok(Ok(_)) => println!("Passive sync completed successfully."),
+                        Ok(Err(e)) => println!("Passive sync failed: {}", e),
+                        Err(_) => println!("Passive sync timed out."),
+                    }
+                    // After sync, we can exit.
+                    std::process::exit(0);
                 });
             }
             _ => {}

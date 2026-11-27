@@ -3,8 +3,14 @@ import { invoke as tauriInvoke, Channel } from "@tauri-apps/api/core";
 import { motion, AnimatePresence } from "framer-motion";
 
 import { listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
+import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { ask, save, open } from "@tauri-apps/plugin-dialog";
 import signupIllustration from "./assets/signup_illustration.png";
+import tutorialModel from "./assets/tutorial_model.png";
+import tutorialPersona from "./assets/tutorial_persona.png";
+import tutorialMemoryLocation from "./assets/tutorial_memory_location.png";
+import tutorialCheckpoint from "./assets/tutorial_checkpoint.png";
+import tutorialCustomization from "./assets/tutorial_customization.png";
 import klieLogoWhite from "./assets/klie_logo_white.png";
 import appIconWhite from "./assets/app_icon_white.png";
 import competitorChai from "./assets/competitor_chai.png";
@@ -15,12 +21,57 @@ import competitorEmochi from "./assets/competitor_emochi.png";
 import competitorSeasoul from "./assets/competitor_seasoul.png";
 import competitorCrushon from "./assets/competitor_crushon.png";
 import competitorJanitor from "./assets/competitor_janitor.png";
+import developerImg from "./assets/developer.jpg";
 import { gsap } from "gsap";
 import Lenis from "lenis";
+// R2C-6: identity-bearing keys go through the user-scoped shim.
+import { setStorageUserId, userStorage, wipeUserStorage } from "./lib/user-storage";
 
 const hasHover = typeof window !== "undefined" && window.innerWidth >= 1024;
 // Base API URL (always points to live production Vercel)
-const API_URL = "https://revtechcompany.com";
+export const API_URL = "https://www.revtechcompany.com";
+const DESKTOP_KEY = "c1e75618ad3df64c537cf8c2949b23f2ca7ffccbb9eae99c0d628797e85bc2d4";
+
+// Logging bridge to Tauri terminal
+if (typeof window !== "undefined") {
+  const originalLog = console.log;
+  const originalError = console.error;
+  const originalWarn = console.warn;
+
+  const sendToRust = (level: string, args: any[]) => {
+    const message = args.map(arg => {
+      if (arg instanceof Error) {
+        return `${arg.message}\n${arg.stack}`;
+      }
+      if (typeof arg === "object") {
+        try { return JSON.stringify(arg); } catch { return String(arg); }
+      }
+      return String(arg);
+    }).join(" ");
+
+    tauriInvoke("log_from_js", { level, message }).catch(() => {});
+  };
+
+  console.log = (...args) => {
+    originalLog(...args);
+    sendToRust("LOG", args);
+  };
+  console.error = (...args) => {
+    originalError(...args);
+    sendToRust("ERROR", args);
+  };
+  console.warn = (...args) => {
+    originalWarn(...args);
+    sendToRust("WARN", args);
+  };
+
+  window.addEventListener("error", (event) => {
+    sendToRust("UNCAUGHT_ERROR", [event.error || event.message]);
+  });
+  window.addEventListener("unhandledrejection", (event) => {
+    sendToRust("UNHANDLED_REJECTION", [event.reason]);
+  });
+}
 
 // Safe invoke helper (top-level for all components to access)
 const invoke = async <T,>(cmd: string, args?: any): Promise<T> => {
@@ -90,10 +141,35 @@ const installExternalLinkInterceptor = (): void => {
 installExternalLinkInterceptor();
 
 const mapLocalCharToCamel = (lc: any): Character => {
-  if (!lc) return lc;
+  if (!lc || typeof lc !== "object") {
+    return {
+      id: "unknown",
+      name: "Unknown",
+      greeting: "",
+      systemPrompt: "",
+      description: "",
+      shortDescription: "",
+      sex: "",
+      isSFW: true,
+      personality: "",
+      hairColor: "",
+      eyeColor: "",
+      skinColor: "",
+      clothes: "",
+      body: "",
+      gadgets: "",
+      imageUrl: "",
+      creatorName: "Offline Cached",
+      creatorId: "",
+      points: 0,
+      isWorld: false,
+      isDownloaded: false,
+      isPrivate: false,
+    };
+  }
   const char: Character = {
-    id: lc.id,
-    name: lc.name,
+    id: lc.id || "unknown",
+    name: lc.name || "Unknown",
     greeting: lc.greeting || "",
     systemPrompt: lc.systemPrompt || "",
     description: lc.description || "",
@@ -112,6 +188,7 @@ const mapLocalCharToCamel = (lc: any): Character => {
     creatorId: lc.creatorId || "",
     isWorld: lc.isWorld === 1 || lc.isWorld === true,
     isDownloaded: lc.isDownloaded === 1 || lc.isDownloaded === true,
+    isPrivate: lc.is_private === 1 || lc.is_private === true || lc.isPrivate === true,
   };
   if (lc.points !== undefined) {
     char.points = lc.points;
@@ -166,6 +243,7 @@ const mapCamelToLocal = (char: Character) => {
     creatorId: char.creatorId || "",
     isWorld: char.isWorld ? true : false,
     isDownloaded: char.isDownloaded ? true : false,
+    is_private: char.isPrivate ? true : false,
   };
 };
 
@@ -204,7 +282,7 @@ const calculateSystemPromptLength = (char: {
   const gadgets = (char.gadgets || "").trim();
   if (gadgets) parts.push(`Gadgets/accessories: ${gadgets}`);
   if (char.isSFW === false) {
-    parts.push("You may engage in mature themes as appropriate.");
+    parts.push("You may engage in unrestricted themes as appropriate.");
   } else {
     parts.push("Keep all responses safe for work and appropriate for all audiences.");
   }
@@ -213,7 +291,7 @@ const calculateSystemPromptLength = (char: {
 };
 
 const getFormattedUserPersona = (): string => {
-  const saved = localStorage.getItem("klie.userPersona");
+  const saved = userStorage.getItem("klie.userPersona");
   if (!saved) return "";
   try {
     const p = JSON.parse(saved);
@@ -260,8 +338,10 @@ import CreatorCard from "@ui/components/CreatorCard";
 import ChatInterface, { ChatBot, ChatMessage } from "@ui/components/ChatInterface";
 import SettingsLayout, { SettingsSection } from "@ui/components/SettingsLayout";
 import SearchGrid, { SearchItem } from "@ui/components/SearchGrid";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@ui/components/ui/dialog";
+import { Component as DeleteAccountDialog } from "@/components/ui/alert-dialog-icon";
 import {
-  BrowserRouter,
+  HashRouter,
   Routes,
   Route,
   Navigate,
@@ -297,6 +377,7 @@ type Character = {
   systemPrompt?: string;
   isWorld?: boolean;
   isDownloaded?: boolean;
+  isPrivate?: boolean;
   locations?: any[];
 };
 
@@ -318,6 +399,7 @@ type Creator = {
   bio?: string;
   followersCount?: number;
   followingCount?: number;
+  isLocalOnly?: boolean;
 };
 
 type AuthProvider = "password";
@@ -330,14 +412,17 @@ type StoredUser = {
   avatarUrl: string;
   role: "admin" | "creator" | "user";
   provider: AuthProvider;
+  points?: number;
 };
-
 type SessionUser = Omit<StoredUser, "password"> & {
   sessionToken?: string;
   subscriptionPlan?: string;
   subscriptionStatus?: string;
   capabilities?: string[];
   totalPoints?: number;
+  redLightEnabled?: boolean;
+  promoCode?: string | null;
+  points?: number;
 };
 
 type DataLogEntry = {
@@ -367,6 +452,7 @@ type CreatorFormState = {
   worldBuilding?: string;
   characterBuilding?: string;
   isWorld: boolean;
+  isPrivate: boolean;
 };
 
 
@@ -406,8 +492,31 @@ function writeStoredSession(user: SessionUser | null) {
   window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(user));
 }
 
+// R2C-6: bind persistence before any state initializer reads — inits below
+// resolve through userStorage against this id.
+if (typeof window !== "undefined") {
+  try {
+    setStorageUserId(readStoredSession()?.id ?? null);
+  } catch {
+    setStorageUserId(null);
+  }
+}
+
 function buildAvatarUrl(name: string) {
   return `https://ui-avatars.com/api/?name=${encodeURIComponent(name)}&background=080808&color=ffffff`;
+}
+
+const RedKeywords = [
+  "sex", "porn", "naked", "nude", "cock", "pussy", "dick", "breast", "boobs", "seductive", "flirtatious", "sensual", "erotic", "horny", "slut", "cunt", "vagina", "penis", "hentai", "milf", "blowjob", "orgasm", "teasing"
+];
+
+function checkRedFunction(text: string): boolean {
+  if (!text) return false;
+  const lower = text.toLowerCase();
+  return RedKeywords.some(kw => {
+    const regex = new RegExp(`\\b${kw}\\b`, 'i');
+    return regex.test(lower);
+  });
 }
 
 const fallbackCharacters: Character[] = [];
@@ -432,6 +541,7 @@ const defaultCreatorForm: CreatorFormState = {
   worldBuilding: "",
   characterBuilding: "",
   isWorld: false,
+  isPrivate: false,
 };
 
 
@@ -822,6 +932,148 @@ function HomeView({
 }) {
   const [creatorsLimit, setCreatorsLimit] = useState(6);
   const [activePlanTab, setActivePlanTab] = useState<"free" | "plus" | "pro">("plus");
+  const [selectedTag, setSelectedTag] = useState("Explore");
+  const [genderFilter, setGenderFilter] = useState<"all" | "female" | "male" | "non-binary" | "other">("all");
+  const [isGenderDropdownOpen, setIsGenderDropdownOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [charactersLimit, setCharactersLimit] = useState(60);
+  const [currentSlide, setCurrentSlide] = useState(0);
+  const [isSearchOverlayOpen, setIsSearchOverlayOpen] = useState(false);
+  const [overlayGenderFilter, setOverlayGenderFilter] = useState<"female" | "male">("female");
+  const [overlaySearchInput, setOverlaySearchInput] = useState("");
+  const [searchHistory, setSearchHistory] = useState<string[]>([]);
+  const [isEditingHistory, setIsEditingHistory] = useState(false);
+  const [isInterestsModalOpen, setIsInterestsModalOpen] = useState(false);
+  const [isEditingInterests, setIsEditingInterests] = useState(false);
+  const [myInterests, setMyInterests] = useState<string[]>([
+    "Explore", "Trending", "Video", "Today", "Romance", "Drama", "Forced Marriage", 
+    "Comedy", "Possessive", "Loyal", "Protective", "Playful", "Love interest", 
+    "Spouse", "Boyfriend", "Potential love"
+  ]);
+
+  useEffect(() => {
+    const storedHistory = userStorage.getItem("klie.search.history");
+    if (storedHistory) {
+      try {
+        setSearchHistory(JSON.parse(storedHistory));
+      } catch (e) {}
+    }
+    const storedInterests = userStorage.getItem("klie.my.interests");
+    if (storedInterests) {
+      try {
+        setMyInterests(JSON.parse(storedInterests));
+      } catch (e) {}
+    }
+  }, []);
+
+  const saveInterests = (next: string[]) => {
+    setMyInterests(next);
+    userStorage.setItem("klie.my.interests", JSON.stringify(next));
+  };
+
+  const handleSearchAction = (query: string) => {
+    const q = query.trim();
+    if (q) {
+      setSearchHistory(prev => {
+        const filtered = prev.filter(x => x !== q);
+        const next = [q, ...filtered].slice(0, 10);
+        userStorage.setItem("klie.search.history", JSON.stringify(next));
+        return next;
+      });
+    }
+    setSearchQuery(q);
+    setIsSearchOverlayOpen(false);
+  };
+
+  const removeHistoryItem = (item: string) => {
+    setSearchHistory(prev => {
+      const next = prev.filter(x => x !== item);
+      userStorage.setItem("klie.search.history", JSON.stringify(next));
+      return next;
+    });
+  };
+
+  const clearAllHistory = () => {
+    setSearchHistory([]);
+    userStorage.removeItem("klie.search.history");
+  };
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setIsSearchOverlayOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
+  const slides = useMemo(() => [
+    {
+      title: "Create & Import Characters",
+      subtitle: "Create your own companion or import from CHAI & Swerve instantly.",
+      bgGradient: "bg-[radial-gradient(circle_at_70%_20%,rgba(139,92,246,0.12),transparent_45%)]",
+      showSpecialIllustration: true,
+    },
+    {
+      title: "Share Klie & Give Feedback",
+      subtitle: "Help us grow! Share the app with friends and send us your feedback.",
+      bgGradient: "bg-[radial-gradient(circle_at_70%_20%,rgba(236,72,153,0.12),transparent_45%)]",
+      showSpecialIllustration: false,
+    },
+    {
+      title: "Immersive Roleplay & Chat",
+      subtitle: "Unlimited chat with thousands of unique characters.",
+      bgGradient: "bg-[radial-gradient(circle_at_70%_20%,rgba(59,130,246,0.12),transparent_45%)]",
+      showSpecialIllustration: false,
+    }
+  ], []);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setCurrentSlide((prev) => (prev + 1) % slides.length);
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [slides.length]);
+
+  const visibleCharacters = useMemo(() => {
+    let result = [...characters];
+
+    // 1. Gender Filter
+    if (genderFilter !== "all") {
+      result = result.filter(c => c.sex?.toLowerCase() === genderFilter);
+    }
+
+    // 2. Search Query Filter
+    if (searchQuery.trim()) {
+      const q = searchQuery.toLowerCase().trim();
+      result = result.filter(c => 
+        c.name.toLowerCase().includes(q) || 
+        c.shortDescription?.toLowerCase().includes(q) || 
+        c.description?.toLowerCase().includes(q)
+      );
+    }
+
+    // 3. Tag Filter
+    if (selectedTag === "Trending") {
+      // Sort by points descending
+      result.sort((a, b) => (b.points || 0) - (a.points || 0));
+    } else if (selectedTag !== "Explore") {
+      const tagLower = selectedTag.toLowerCase();
+      result = result.filter(c => {
+        // Check personality tags
+        if (c.personality?.toLowerCase().includes(tagLower)) return true;
+        // Fallback checks
+        const desc = (c.shortDescription || c.description || "").toLowerCase();
+        if (tagLower === "supernatural" && (desc.includes("vampire") || desc.includes("werewolf") || desc.includes("monster") || desc.includes("magic") || desc.includes("god"))) return true;
+        if (tagLower === "romance" && (desc.includes("girlfriend") || desc.includes("boyfriend") || desc.includes("love") || desc.includes("marry") || desc.includes("wife") || desc.includes("husband"))) return true;
+        if (tagLower === "school" && (desc.includes("school") || desc.includes("academy") || desc.includes("class") || desc.includes("student"))) return true;
+        return false;
+      });
+    }
+
+    return result.slice(0, charactersLimit);
+  }, [characters, selectedTag, genderFilter, searchQuery, charactersLimit]);
 
   const sortedCreators = useMemo(() => {
     const sorted = [...creators].sort((a, b) => b.totalPoints - a.totalPoints);
@@ -863,7 +1115,7 @@ function HomeView({
       try {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 2000);
-        const res = await fetch("https://revtechcompany.com/api/currency", { signal: controller.signal });
+        const res = await fetch(`${API_URL}/api/currency`, { signal: controller.signal });
         clearTimeout(timeoutId);
         if (res.ok) {
           const data = await res.json();
@@ -954,190 +1206,665 @@ function HomeView({
     };
   }, []);
 
+  const tags = myInterests;
+
   return (
     <motion.div
       initial={{ opacity: 0, y: 12, scale: 0.995 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={{ opacity: 0, y: -10, scale: 0.995 }}
       transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-      className="space-y-10"
+      className="flex flex-col gap-6 text-left"
     >
-      <section className="glass-card rounded-2xl bg-[radial-gradient(circle_at_20%_20%,rgba(255,255,255,0.06),transparent_45%),radial-gradient(circle_at_80%_10%,rgba(255,255,255,0.08),transparent_40%),linear-gradient(120deg,rgba(0,0,0,0.35),rgba(0,0,0,0.1))] p-5 border border-white/[0.05]">
-        <div className="grid gap-5 lg:grid-cols-[260px_1fr]">
-          <div className="rounded-xl bg-white/[0.03] p-5 border border-white/[0.04]">
-            <h2 className="font-display text-lg font-bold text-text-high">Find Your Plan</h2>
-            <p className="mt-2 text-[11px] leading-relaxed text-text-muted">
-              Choose the path that fits: Free, Plus, or Pro. Upgrade to unlock memory, training, and creator perks.
-            </p>
-            <div className="mt-4 space-y-1.5 text-[11px] text-text-muted font-semibold">
-              <div className="font-display font-bold text-text-subtle mb-1.5 uppercase tracking-widest text-[9px]">Support us</div>
-              <a className="flex items-center gap-2 hover:text-text-high transition group" href="https://github.com/LeLe-Italian-Developer/klie.git" target="_blank" rel="noreferrer">
-                <span className="w-1 h-1 rounded-full bg-text-subtle group-hover:bg-primary-400 transition" />
-                GitHub
-              </a>
-              <a className="flex items-center gap-2 hover:text-text-high transition group" href="https://www.reddit.com/r/KlieHub/" target="_blank" rel="noreferrer">
-                <span className="w-1 h-1 rounded-full bg-text-subtle group-hover:bg-primary-400 transition" />
-                Reddit
-              </a>
-              <a className="flex items-center gap-2 hover:text-text-high transition group" href="#">
-                <span className="w-1 h-1 rounded-full bg-text-subtle group-hover:bg-primary-400 transition" />
-                Discord
-              </a>
-            </div>
-          </div>
-          <div className="flex-1 hidden lg:block">
-            {/* Mobile Plan Selector Tabs */}
-            <div className="flex md:hidden items-center justify-center gap-1 rounded-full bg-surface-900/50 p-1 border border-white/6 mb-4 max-w-xs mx-auto">
-              {(["free", "plus", "pro"] as const).map((plan) => {
-                const active = activePlanTab === plan;
-                return (
-                  <button
-                    key={plan}
-                    onClick={() => setActivePlanTab(plan)}
-                    className={`flex-1 rounded-full py-1.5 text-[10px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
-                      active ? "bg-white text-black font-extrabold shadow-md" : "text-text-muted hover:text-text-high"
-                    }`}
-                  >
-                    {plan}
-                  </button>
-                );
-              })}
+      {/* Emochi-Style Banner Carousel */}
+      <section className="hidden md:flex relative w-full aspect-[21/8] md:aspect-[21/6] rounded-3xl overflow-hidden border border-white/5 bg-black items-center p-6 md:p-10 group select-none order-1">
+        {/* Slide Content Rendering with AnimatePresence */}
+        <AnimatePresence mode="wait">
+          <motion.div
+            key={currentSlide}
+            initial={{ opacity: 0, x: 15 }}
+            animate={{ opacity: 1, x: 0 }}
+            exit={{ opacity: 0, x: -15 }}
+            transition={{ duration: 0.35, ease: "easeInOut" }}
+            className="absolute inset-0 flex items-center p-6 md:p-10"
+          >
+            {/* Dynamic Background Gradient */}
+            <div className={`absolute inset-0 ${slides[currentSlide].bgGradient}`} />
+            
+            {/* Text Content (Left 60%) */}
+            <div className="relative z-10 max-w-[60%] space-y-1.5 md:space-y-3">
+              <h1 className="font-display text-2xl md:text-4xl font-black tracking-tight text-white leading-tight">
+                {slides[currentSlide].title}
+              </h1>
+              <p className="text-[11px] md:text-xs text-white/50 font-normal leading-relaxed max-w-sm">
+                {slides[currentSlide].subtitle}
+              </p>
             </div>
 
-            <div className={`grid gap-3 grid-cols-1 ${!(currentUser?.subscriptionPlan === "PLUS" || currentUser?.subscriptionPlan === "PRO") ? "md:grid-cols-4" : "md:grid-cols-3"}`}>
-              {!(currentUser?.subscriptionPlan === "PLUS" || currentUser?.subscriptionPlan === "PRO") && (
-                <div className={`glass-card rounded-xl p-4 flex flex-col justify-center items-center text-center text-xs font-semibold text-text-muted border border-white/[0.05] bg-surface-900/30 ${activePlanTab === "free" ? "flex" : "hidden md:flex"}`}>
-                  <div className="font-bold text-rose-400 uppercase tracking-wider mb-2 text-[9px]">AD Spot</div>
-                  <span className="text-[11px]">AD (free users)</span>
-                  <span className="text-[9px] mt-1 text-text-subtle">Subscribe to remove</span>
+            {/* Planet Horizon / Special Illustration */}
+            {slides[currentSlide].showSpecialIllustration ? (
+              <div className="absolute right-6 bottom-0 w-[40%] h-[120px] pointer-events-none flex flex-col justify-end items-center">
+                {/* Curved Horizon */}
+                <div className="w-full h-8 bg-neutral-950 rounded-t-full border-t border-white/10 relative overflow-visible flex justify-center gap-3 px-6">
+                  {/* Glowing Colored Spheres */}
+                  <div className="w-4 h-4 rounded-full bg-green-400 shadow-[0_0_12px_rgba(74,222,128,0.8)] -mt-2 animate-pulse" style={{ animationDelay: "0.1s" }} />
+                  <div className="w-4.5 h-4.5 rounded-full bg-yellow-400 shadow-[0_0_14px_rgba(250,204,21,0.8)] -mt-3 animate-pulse" style={{ animationDelay: "0.3s" }} />
+                  <div className="w-5 h-5 rounded-full bg-orange-500 shadow-[0_0_16px_rgba(249,115,22,0.8)] -mt-4 animate-pulse" style={{ animationDelay: "0.5s" }} />
+                  <div className="w-4.5 h-4.5 rounded-full bg-amber-400 shadow-[0_0_14px_rgba(251,191,36,0.8)] -mt-3 animate-pulse" style={{ animationDelay: "0.7s" }} />
+                  <div className="w-4 h-4 rounded-full bg-purple-500 shadow-[0_0_12px_rgba(168,85,247,0.8)] -mt-2 animate-pulse" style={{ animationDelay: "0.9s" }} />
                 </div>
+              </div>
+            ) : (
+              <div className="absolute right-12 bottom-0 w-[35%] h-[80%] pointer-events-none flex items-center justify-center">
+                {/* Glowing Aura visual */}
+                <div className="w-40 h-40 rounded-full bg-white/5 blur-3xl animate-pulse" />
+              </div>
+            )}
+          </motion.div>
+        </AnimatePresence>
+
+        {/* Left Arrow Button */}
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            setCurrentSlide((prev) => (prev - 1 + slides.length) % slides.length);
+          }}
+          className="absolute left-4 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/40 backdrop-blur-md border border-white/10 flex items-center justify-center text-white cursor-pointer opacity-0 group-hover:opacity-100 transition-all duration-300 z-30 hover:bg-black/60"
+        >
+          <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
+            <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
+          </svg>
+        </button>
+
+        {/* Right Arrow Button */}
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            setCurrentSlide((prev) => (prev + 1) % slides.length);
+          }}
+          className="absolute right-4 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/40 backdrop-blur-md border border-white/10 flex items-center justify-center text-white cursor-pointer opacity-0 group-hover:opacity-100 transition-all duration-300 z-30 hover:bg-black/60"
+        >
+          <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
+            <path strokeLinecap="round" strokeLinejoin="round" d="M9 5l7 7-7 7" />
+          </svg>
+        </button>
+
+        {/* Flat Bar Indicators with Progress Fill Animation */}
+        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 z-20">
+          <style>{`
+            @keyframes carousel-progress {
+              from { width: 0%; }
+              to { width: 100%; }
+            }
+          `}</style>
+          {slides.map((_, idx) => (
+            <button
+              key={idx}
+              onClick={() => setCurrentSlide(idx)}
+              className="relative h-[3px] w-7 bg-white/20 rounded-full overflow-hidden cursor-pointer transition-colors duration-200 hover:bg-white/30"
+            >
+              {idx === currentSlide && (
+                <div 
+                  className="absolute inset-y-0 left-0 bg-white rounded-full"
+                  style={{
+                    animation: "carousel-progress 5000ms linear forwards"
+                  }}
+                />
               )}
-
-              {/* Free Plan */}
-              <div className={`glass-card rounded-xl p-4 flex flex-col justify-between border border-white/[0.05] bg-surface-900/30 ${activePlanTab === "free" ? "flex" : "hidden md:flex"}`}>
-                <div className="text-left">
-                  <div className="text-[11px] font-bold text-text-high">Free</div>
-                  <div className="text-lg font-black text-text-high mt-1">{currency.symbol} {currency.freePrice}<span className="text-[10px] font-normal text-text-muted"> / mo</span></div>
-                  <ul className="mt-3 space-y-1.5 text-[10px] text-text-muted list-none pl-0">
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />Unlimited Messages</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />Ads every 20 messages</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />RAG Memory (70 msg)</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />1 Checkpoint</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />5 Locations</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />15 Personas</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />SFW & NSFW ON</li>
-                  </ul>
-                </div>
-              </div>
-
-              {/* Plus Plan — Popular */}
-              <div className={`relative glass-card rounded-xl p-4 flex flex-col justify-between border border-primary-500/25 bg-primary-500/[0.04] ${activePlanTab === "plus" ? "flex" : "hidden md:flex"}`}>
-                <div className="absolute -top-2.5 left-1/2 -translate-x-1/2 px-3 py-0.5 rounded-full bg-primary-400 text-[9px] font-black text-black uppercase tracking-wider shadow-lg shadow-primary-500/20">Popular</div>
-                <div className="text-left mt-1">
-                  <div className="text-[11px] font-bold text-primary-400">Plus</div>
-                  <div className="text-lg font-black text-primary-400 mt-1">{currency.symbol} {currency.plusPrice}<span className="text-[10px] font-normal text-text-muted"> / mo</span></div>
-                  <ul className="mt-3 space-y-1.5 text-[10px] text-text-muted list-none pl-0">
-                    <li className="flex items-center gap-1.5 text-primary-400 font-bold"><span className="w-1 h-1 rounded-full bg-primary-400 flex-shrink-0" />No ADS (Ad-Free)</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />RAG Memory (300 msg)</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />3 Checkpoints</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />20 Locations</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />30 Personas</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />Everything in Free</li>
-                  </ul>
-                </div>
-              </div>
-
-              {/* Pro Plan */}
-              <div className={`glass-card rounded-xl p-4 flex flex-col justify-between border border-amber-500/25 bg-amber-500/[0.04] ${activePlanTab === "pro" ? "flex" : "hidden md:flex"}`}>
-                <div className="text-left">
-                  <div className="text-[11px] font-bold text-amber-400">Pro</div>
-                  <div className="text-lg font-black text-amber-400 mt-1">{currency.symbol} {currency.proPrice}<span className="text-[10px] font-normal text-text-muted"> / mo</span></div>
-                  <ul className="mt-3 space-y-1.5 text-[10px] text-text-muted list-none pl-0">
-                    <li className="flex items-center gap-1.5 text-amber-400 font-bold"><span className="w-1 h-1 rounded-full bg-amber-400 flex-shrink-0" />Unlimited RAG Memory</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />30 Checkpoints</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />50 Locations</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />60 Personas</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />TurboQuant Model</li>
-                    <li className="flex items-center gap-1.5"><span className="w-1 h-1 rounded-full bg-text-subtle flex-shrink-0" />Everything in Plus</li>
-                  </ul>
-                </div>
-              </div>
-            </div>
-          </div>
+            </button>
+          ))}
         </div>
       </section>
+      {/* Emochi-Style Filter Bar */}
+      <section className="flex flex-col md:flex-row md:items-center justify-between gap-4 py-3 border-t md:border-t-0 border-white/[0.03] w-full order-3 md:order-2 fixed bottom-[76px] left-0 right-0 bg-[hsl(var(--surface-900))] px-4 z-30 md:relative md:bottom-auto md:left-auto md:right-auto md:bg-transparent md:px-0 md:z-auto">
+        {/* Left: Filter Tags */}
+        <div className="flex items-center gap-3.5 flex-1 min-w-0 order-2 md:order-none">
+          {/* Gender Filter Button & Dropdown */}
+          <div className="relative flex-shrink-0">
+            <button 
+              onClick={() => setIsGenderDropdownOpen(!isGenderDropdownOpen)}
+              className="w-[30px] h-[30px] rounded-full flex items-center justify-center transition cursor-pointer border border-white/10 bg-[#161616] text-white/80 hover:bg-[#222] hover:text-white"
+              title="Gender Filter"
+            >
+              <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+                <circle cx="12" cy="9" r="5" />
+                <line x1="12" y1="14" x2="12" y2="21" />
+                <line x1="9" y1="18" x2="15" y2="18" />
+              </svg>
+            </button>
 
-      <section className="space-y-5">
-        <h2 className="section-header font-display text-xl font-black text-text-high tracking-tight">Top 5 Characters in Klie</h2>
-        <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-3 xl:grid-cols-5">
-          {characters.length === 0 ? (
-            Array.from({ length: 5 }).map((_, i) => (
-              <div key={i} className="shimmer-skeleton w-full aspect-[3/4] rounded-2xl" />
-            ))
-          ) : (
-            characters
-              .sort((a, b) => (b.points || 0) - (a.points || 0))
-              .slice(0, 5)
-              .map((c, index) => (
-                <motion.div
-                  key={c.id}
-                  initial={{ opacity: 0, y: 18, scale: 0.97 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  transition={{ duration: 0.4, delay: index * 0.07, ease: [0.16, 1, 0.3, 1] }}
+            {/* Gender Dropdown Menu */}
+            {isGenderDropdownOpen && (
+              <div className="absolute bottom-full left-0 mb-2 md:bottom-auto md:top-full md:mb-0 md:mt-2 w-48 rounded-2xl shadow-2xl z-50 p-1.5 bg-[#121212] border border-white/5 flex flex-col gap-0.5">
+                {/* Option: All */}
+                <button
+                  onClick={() => {
+                    setGenderFilter("all");
+                    setIsGenderDropdownOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-3.5 px-3 py-2.5 text-[12px] font-extrabold text-left rounded-xl transition cursor-pointer ${
+                    genderFilter === "all" ? "bg-white/10 text-white" : "text-white/60 hover:text-white hover:bg-white/5"
+                  }`}
                 >
-                  <div className="block cursor-pointer" onClick={() => onSelectCharacter(c.id)}>
-                    <CharacterCard {...c} points={c.points || 0} onClick={() => onSelectCharacter(c.id)} />
-                  </div>
-                </motion.div>
-              ))
-          )}
+                  <svg className="w-4 h-4 text-white/70" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                    <circle cx="7" cy="7" r="1.75" /><circle cx="17" cy="7" r="1.75" /><circle cx="7" cy="17" r="1.75" /><circle cx="17" cy="17" r="1.75" />
+                  </svg>
+                  All
+                </button>
+                {/* Option: Male */}
+                <button
+                  onClick={() => {
+                    setGenderFilter("male");
+                    setIsGenderDropdownOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-3.5 px-3 py-2.5 text-[12px] font-extrabold text-left rounded-xl transition cursor-pointer ${
+                    genderFilter === "male" ? "bg-white/10 text-white" : "text-white/60 hover:text-white hover:bg-white/5"
+                  }`}
+                >
+                  <svg className="w-4 h-4 text-white/70" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                    <circle cx="10" cy="14" r="5" /><line x1="14" y1="10" x2="20" y2="4" /><polyline points="15 4 20 4 20 9" />
+                  </svg>
+                  Male
+                </button>
+                {/* Option: Female */}
+                <button
+                  onClick={() => {
+                    setGenderFilter("female");
+                    setIsGenderDropdownOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-3.5 px-3 py-2.5 text-[12px] font-extrabold text-left rounded-xl transition cursor-pointer ${
+                    genderFilter === "female" ? "bg-white/10 text-white" : "text-white/60 hover:text-white hover:bg-white/5"
+                  }`}
+                >
+                  <svg className="w-4 h-4 text-white/70" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
+                    <circle cx="12" cy="9" r="5" /><line x1="12" y1="14" x2="12" y2="21" /><line x1="9" y1="18" x2="15" y2="18" />
+                  </svg>
+                  Female
+                </button>
+                {/* Option: Non Binary */}
+                <button
+                  onClick={() => {
+                    setGenderFilter("non-binary");
+                    setIsGenderDropdownOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-3.5 px-3 py-2.5 text-[12px] font-extrabold text-left rounded-xl transition cursor-pointer ${
+                    genderFilter === "non-binary" ? "bg-white/10 text-white" : "text-white/60 hover:text-white hover:bg-white/5"
+                  }`}
+                >
+                  <svg className="w-4 h-4 text-white/70" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
+                    <circle cx="12" cy="9" r="5" /><line x1="12" y1="14" x2="12" y2="21" />
+                  </svg>
+                  Non binary
+                </button>
+                {/* Option: Other */}
+                <button
+                  onClick={() => {
+                    setGenderFilter("other");
+                    setIsGenderDropdownOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-3.5 px-3 py-2.5 text-[12px] font-extrabold text-left rounded-xl transition cursor-pointer ${
+                    genderFilter === "other" ? "bg-white/10 text-white" : "text-white/60 hover:text-white hover:bg-white/5"
+                  }`}
+                >
+                  <svg className="w-4 h-4 text-white/70" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                    <circle cx="12" cy="12" r="4" /><line x1="12" y1="8" x2="12" y2="3" /><line x1="10" y1="5" x2="14" y2="5" /><line x1="15" y1="9" x2="19" y2="5" /><polyline points="16 5 19 5 19 8" />
+                  </svg>
+                  Other
+                </button>
+              </div>
+            )}
+          </div>
+          
+          {/* Separator */}
+          <span className="h-4.5 w-px bg-white/10 flex-shrink-0" />
+ 
+          {/* Tag Pills */}
+          <div className="flex items-center gap-2.5 overflow-x-auto no-scrollbar flex-1 py-1">
+            {tags.map((tag) => {
+              const active = selectedTag === tag;
+              return (
+                <button
+                  key={tag}
+                  onClick={() => setSelectedTag(tag)}
+                  className={`px-4 py-1.5 rounded-full text-[11px] font-extrabold transition-all cursor-pointer whitespace-nowrap ${
+                    active 
+                      ? "bg-[hsl(var(--surface-700))] text-[hsl(var(--text-high))]" 
+                      : "bg-transparent text-[hsl(var(--text-muted))] hover:text-[hsl(var(--text-high))]"
+                  }`}
+                >
+                  {tag}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* List Icon Button */}
+          <button 
+            onClick={() => setIsInterestsModalOpen(true)}
+            className="flex-shrink-0 w-8 h-8 rounded-full bg-white/5 flex items-center justify-center text-white/80 hover:bg-white/10 transition cursor-pointer"
+          >
+            <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="8" y1="6" x2="21" y2="6" /><line x1="8" y1="12" x2="21" y2="12" /><line x1="8" y1="18" x2="21" y2="18" />
+              <line x1="3" y1="6" x2="3.01" y2="6" /><line x1="3" y1="12" x2="3.01" y2="12" /><line x1="3" y1="18" x2="3.01" y2="18" />
+            </svg>
+          </button>
+        </div>
+ 
+        {/* Right: Search Bar */}
+        <div className="relative w-full md:w-[280px] flex-shrink-0 order-1 md:order-none">
+          <svg className="absolute left-3.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-white/40" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
+            <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+          </svg>
+          <input
+            type="text"
+            placeholder="Search characters..."
+            value={searchQuery}
+            onFocus={() => {
+              setOverlaySearchInput(searchQuery);
+              setIsSearchOverlayOpen(true);
+            }}
+            readOnly
+            className="w-full h-9 pl-10 pr-4 rounded-full bg-white/[0.03] text-[11px] text-white placeholder-white/30 cursor-pointer focus:outline-none focus:bg-white/[0.06] transition-all"
+          />
         </div>
       </section>
 
-      <section className="space-y-5">
-        <h2 className="section-header font-display text-xl font-black text-text-high tracking-tight">Top Creators</h2>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-2 md:grid-cols-4 lg:grid-cols-4 xl:grid-cols-3">
-          {visibleCreators.length === 0 ? (
-            Array.from({ length: 3 }).map((_, i) => (
-              <div key={i} className="shimmer-skeleton h-[110px] w-full rounded-2xl" />
+      {/* Characters Grid */}
+      <section className="space-y-6 order-2 md:order-3 pb-28 md:pb-0">
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 w-full">
+          {visibleCharacters.length === 0 ? (
+            Array.from({ length: 15 }).map((_, i) => (
+              <div key={i} className="shimmer-skeleton w-full aspect-[2/3] rounded-2xl" />
             ))
           ) : (
-            visibleCreators.map((creator, index) => (
+            visibleCharacters.map((c, index) => (
               <motion.div
-                key={creator.handle}
+                key={c.id}
                 initial={{ opacity: 0, y: 18, scale: 0.97 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
-                transition={{ duration: 0.4, delay: index * 0.07, ease: [0.16, 1, 0.3, 1] }}
+                transition={{ duration: 0.4, delay: Math.min(index * 0.03, 0.3), ease: [0.16, 1, 0.3, 1] }}
               >
-                <CreatorCard
-                  {...creator}
-                  isFollowing={followedCreatorIds.includes(creator.id || creator.handle)}
-                  onFollow={creator.id === currentUser?.id ? undefined : () => onFollowCreator(creator.id || creator.handle)}
-                  onClick={() => onSelectCreator(creator)}
-                />
+                <div className="block cursor-pointer" onClick={() => onSelectCharacter(c.id)}>
+                  <CharacterCard {...c} points={c.points || 0} onClick={() => onSelectCharacter(c.id)} />
+                </div>
               </motion.div>
             ))
           )}
         </div>
 
-        {(creatorsLimit < 30 && sortedCreators.length >= 5) && (
-          <div className="flex justify-center mt-6">
-            <motion.button
-              whileHover={hasHover ? { scale: 1.03, y: -1 } : undefined}
-              whileTap={{ scale: 0.97 }}
-              onClick={async () => {
-                if (onLoadMoreCreators) {
-                  await onLoadMoreCreators();
-                }
-                setCreatorsLimit((prev) => Math.min(prev + 6, 30));
-              }}
-              className="btn-primary-glow px-8 py-3 rounded-full border border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-xs font-bold text-text-high transition-all cursor-pointer shadow-lg hover:border-white/15 hover:shadow-xl"
+        {/* View More Button */}
+        {characters.length > charactersLimit && (
+          <div className="flex justify-center pt-4">
+            <button
+              onClick={() => setCharactersLimit((prev) => prev + 60)}
+              className="w-full h-11 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center text-xs font-extrabold uppercase tracking-wider text-white hover:bg-white/10 transition cursor-pointer"
             >
-              See more
-            </motion.button>
+              View More
+            </button>
           </div>
         )}
       </section>
+
+      {/* Emochi-Style Search Overlay Modal */}
+      <AnimatePresence>
+        {isSearchOverlayOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.2 }}
+            onClick={() => setIsSearchOverlayOpen(false)}
+            className="fixed inset-0 bg-black/65 backdrop-blur-md z-[100] flex items-center justify-center p-4"
+          >
+            <motion.div
+              initial={{ scale: 0.96, y: 10 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.96, y: 10 }}
+              transition={{ type: "spring", stiffness: 350, damping: 28 }}
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-[540px] w-full bg-[hsl(var(--surface-800))] border border-white/[0.05] rounded-[24px] p-6 shadow-2xl space-y-5 text-left relative overflow-hidden"
+            >
+              {/* Search Bar inside Modal */}
+              <div className="relative w-full">
+                <svg className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-white/40" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                </svg>
+                <input
+                  type="text"
+                  autoFocus
+                  placeholder="Search characters..."
+                  value={overlaySearchInput}
+                  onChange={(e) => setOverlaySearchInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      handleSearchAction(overlaySearchInput);
+                    }
+                  }}
+                  className="w-full h-10 pl-11 pr-4 rounded-full bg-white/[0.05] border border-white/10 text-[13px] text-white placeholder-white/30 focus:outline-none focus:border-white/20 focus:bg-white/[0.08] transition-all"
+                />
+              </div>
+
+              {/* History Section (only visible if there are items) */}
+              {searchHistory.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-extrabold uppercase tracking-wider text-white/40">History</span>
+                    <div className="flex items-center">
+                      {isEditingHistory ? (
+                        <>
+                          <button 
+                            onClick={clearAllHistory} 
+                            className="text-white/60 hover:text-white transition cursor-pointer flex items-center gap-1 text-[11px] font-bold"
+                          >
+                            <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                              <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                            </svg>
+                            Clear
+                          </button>
+                          <button 
+                            onClick={() => setIsEditingHistory(false)} 
+                            className="text-white/60 hover:text-white transition cursor-pointer flex items-center gap-1 text-[11px] font-bold ml-3.5"
+                          >
+                            <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                              <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                            </svg>
+                            Done
+                          </button>
+                        </>
+                      ) : (
+                        <button 
+                          onClick={() => setIsEditingHistory(true)} 
+                          className="text-white/40 hover:text-white/80 transition cursor-pointer"
+                        >
+                          <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                          </svg>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {searchHistory.map((item) => (
+                      isEditingHistory ? (
+                        <div 
+                          key={item} 
+                          className="flex items-center gap-1 px-3 py-1.5 rounded-full bg-white/5 border border-white/[0.03] text-white/80 text-[11px] font-bold"
+                        >
+                          <span>{item}</span>
+                          <button 
+                            onClick={() => removeHistoryItem(item)} 
+                            className="text-white/40 hover:text-white/80 cursor-pointer ml-1 text-[12px] font-extrabold leading-none"
+                          >
+                            &times;
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          key={item}
+                          onClick={() => handleSearchAction(item)}
+                          className="px-3 py-1.5 rounded-full bg-white/5 border border-white/[0.03] text-white/80 text-[11px] font-bold hover:bg-white/10 cursor-pointer transition-all"
+                        >
+                          {item}
+                        </button>
+                      )
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Hot Tags Section */}
+              <div className="space-y-2.5">
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-white/40">
+                  Hot
+                </div>
+                <div className="flex flex-wrap gap-2 max-h-[88px] overflow-hidden relative pr-8">
+                  {["141", "BL", "GI", "Jungkook", "Mafia", "wlw", "Bakugo", "Verity", "mha", "Femboy", "bully", "enemy", "yandere", "Ghost", "gay", "Jax", "Hyunjin", "gojo", "school", "nerd", "bts"].map((tag) => (
+                    <button
+                      key={tag}
+                      onClick={() => handleSearchAction(tag)}
+                      className="px-3.5 py-1.5 rounded-full bg-white/5 border border-white/[0.03] text-white/80 text-[11px] font-bold hover:bg-white/10 cursor-pointer transition-all duration-150"
+                    >
+                      {tag}
+                    </button>
+                  ))}
+                  <button className="absolute right-0 bottom-1 w-6 h-6 rounded-full bg-white/5 flex items-center justify-center text-white/60 hover:bg-white/10 transition cursor-pointer">
+                    <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="3">
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              {/* Trending Section */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-[13px] font-extrabold text-white">Trending</span>
+                  {/* Gender Toggle Pills */}
+                  <div className="flex gap-1 bg-white/5 p-0.5 rounded-full border border-white/[0.02]">
+                    {(["female", "male"] as const).map((gender) => (
+                      <button
+                        key={gender}
+                        onClick={() => setOverlayGenderFilter(gender)}
+                        className={`px-3 py-1 rounded-full text-[10px] font-extrabold capitalize transition-all cursor-pointer ${
+                          overlayGenderFilter === gender
+                            ? "bg-white/10 text-white"
+                            : "text-white/40 hover:text-white/80"
+                        }`}
+                      >
+                        {gender}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Trending Characters List */}
+                <div className="space-y-2">
+                  {characters
+                    .filter((c) => c.sex?.toLowerCase() === overlayGenderFilter)
+                    .sort((a, b) => (b.points || 0) - (a.points || 0))
+                    .slice(0, 3)
+                    .map((c, idx) => {
+                      const pointsText = new Intl.NumberFormat("en-US", {
+                        notation: "compact",
+                        compactDisplay: "short",
+                        maximumFractionDigits: 1,
+                      }).format(c.points || 0);
+                      
+                      const rankColor = 
+                        idx === 0 ? "text-amber-500" :
+                        idx === 1 ? "text-sky-400" :
+                        idx === 2 ? "text-orange-400" : "text-white/20";
+
+                      return (
+                        <div
+                          key={c.id}
+                          onClick={() => {
+                            onSelectCharacter(c.id);
+                            setIsSearchOverlayOpen(false);
+                          }}
+                          className="flex items-center justify-between p-2 rounded-2xl hover:bg-white/[0.03] transition-all cursor-pointer group"
+                        >
+                          <div className="flex items-center gap-4 min-w-0">
+                            {/* Rank Number */}
+                            <span className={`text-base font-black w-4 text-center ${rankColor}`}>
+                              {idx + 1}
+                            </span>
+                            {/* Avatar */}
+                            <img
+                              src={c.imageUrl || "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?q=80&w=120"}
+                              alt={c.name}
+                              className="w-10 h-10 object-cover rounded-full border border-white/5 flex-shrink-0"
+                            />
+                            {/* Name & Creator */}
+                            <div className="min-w-0">
+                              <h4 className="text-[13px] font-extrabold text-white truncate group-hover:text-white transition-colors">
+                                {c.name}
+                              </h4>
+                              <p className="text-[10px] text-white/35 font-medium truncate mt-0.5">
+                                @{c.creatorName || "creator"}
+                              </p>
+                            </div>
+                          </div>
+                          {/* Points */}
+                          <div className="flex items-center gap-1 text-[11px] font-extrabold text-white/60">
+                            <svg className="w-3 h-3 fill-current text-white/40" viewBox="0 0 24 24">
+                              <path d="M20 2H4c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM6 9h12v2H6V9zm8 5H6v-2h8v2zm4-6H6V6h12v2z"/>
+                            </svg>
+                            <span>{pointsText}</span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+
+              {/* Exit Indicator */}
+              <div className="flex justify-end pt-2">
+                <div className="flex items-center text-white/40">
+                  <span className="bg-white/10 border border-white/10 text-[9px] font-extrabold px-1.5 py-0.5 rounded mr-1.5 uppercase tracking-wider">
+                    esc
+                  </span>
+                  <span className="text-[9.5px] font-bold uppercase tracking-wider">
+                    Exit Search
+                  </span>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Emochi-Style Interests Modal */}
+      <AnimatePresence>
+        {isInterestsModalOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.2 }}
+            onClick={() => {
+              setIsInterestsModalOpen(false);
+              setIsEditingInterests(false);
+            }}
+            className="fixed inset-0 bg-black/70 backdrop-blur-md z-[100] flex items-center justify-center p-4"
+          >
+            <motion.div
+              initial={{ scale: 0.96, y: 10 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.96, y: 10 }}
+              transition={{ type: "spring", stiffness: 350, damping: 28 }}
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-xl w-full bg-[hsl(var(--surface-800))] border border-white/[0.05] rounded-[24px] p-6 shadow-2xl space-y-5 text-left relative max-h-[85vh] overflow-y-auto no-scrollbar"
+            >
+              {/* Header */}
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-base font-extrabold text-white">My Interests</h3>
+                  <p className="text-[10px] text-white/35 font-medium mt-0.5">
+                    {isEditingInterests ? "Press &times; to remove from interests" : "Tap to enter"}
+                  </p>
+                </div>
+                <button
+                  onClick={() => setIsEditingInterests(!isEditingInterests)}
+                  className="px-4 py-1.5 rounded-full bg-white/5 border border-white/[0.03] text-white text-[11px] font-bold hover:bg-white/10 transition cursor-pointer"
+                >
+                  {isEditingInterests ? "Done" : "Edit"}
+                </button>
+              </div>
+
+              {/* My Interests Tags */}
+              <div className="flex flex-wrap gap-2">
+                {myInterests.map((interest) => {
+                  const isDefault = ["Explore", "Trending", "Video", "Today"].includes(interest);
+                  return (
+                    <div
+                      key={interest}
+                      className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/5 border border-white/[0.03] text-white/80 text-[11px] font-bold"
+                    >
+                      {isEditingInterests && !isDefault && (
+                        <span className="text-white/30 mr-0.5 cursor-grab">⋮⋮</span>
+                      )}
+                      <span>{interest}</span>
+                      {isEditingInterests && !isDefault && (
+                        <button
+                          onClick={() => saveInterests(myInterests.filter((x) => x !== interest))}
+                          className="text-white/40 hover:text-white/80 cursor-pointer ml-1 text-[12px] font-extrabold leading-none"
+                        >
+                          &times;
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Discover More Section */}
+              <div className="space-y-4 pt-2 border-t border-white/[0.03]">
+                <div>
+                  <h4 className="text-sm font-extrabold text-white">Discover More</h4>
+                  <p className="text-[10px] text-white/35 font-medium mt-0.5">
+                    Tap to add to your interests
+                  </p>
+                </div>
+
+                {/* Theme Group */}
+                <div className="space-y-2">
+                  <h5 className="text-[10px] font-extrabold uppercase tracking-wider text-white/40">Theme</h5>
+                  <div className="flex flex-wrap gap-2">
+                    {["Slice of life", "Dark Romance", "School", "Coming of Age", "Conflict", "Family", "BL", "Betrayal", "Supernatural", "Friendship", "Horror", "Crime"]
+                      .filter((t) => !myInterests.includes(t))
+                      .map((tag) => (
+                        <button
+                          key={tag}
+                          onClick={() => saveInterests([...myInterests, tag])}
+                          className="px-3.5 py-1.5 rounded-full bg-[#18181b] border border-white/[0.02] text-white/60 hover:text-white hover:bg-white/5 text-[11px] font-bold cursor-pointer transition"
+                        >
+                          {tag}
+                        </button>
+                      ))}
+                  </div>
+                </div>
+
+                {/* Personality Group */}
+                <div className="space-y-2">
+                  <h5 className="text-[10px] font-extrabold uppercase tracking-wider text-white/40">Personality</h5>
+                  <div className="flex flex-wrap gap-2">
+                    {["Secretive", "Flirty", "Emotional", "Arrogant", "Teasing", "Violent", "Dominant", "Jealous", "Affectionate", "Gentle", "Manipulative", "Strong-willed", "Introverted", "Hostile", "Strict", "Intelligent", "Kind"]
+                      .filter((t) => !myInterests.includes(t))
+                      .map((tag) => (
+                        <button
+                          key={tag}
+                          onClick={() => saveInterests([...myInterests, tag])}
+                          className="px-3.5 py-1.5 rounded-full bg-[#18181b] border border-white/[0.02] text-white/60 hover:text-white hover:bg-white/5 text-[11px] font-bold cursor-pointer transition"
+                        >
+                          {tag}
+                        </button>
+                      ))}
+                  </div>
+                </div>
+
+                {/* Relationship Group */}
+                <div className="space-y-2">
+                  <h5 className="text-[10px] font-extrabold uppercase tracking-wider text-white/40">Relationship with User</h5>
+                  <div className="flex flex-wrap gap-2">
+                    {["Friend", "Romantic Partner", "Stranger", "Forbidden Love", "Enemy", "Obsessive Lover", "Protector", "Classmate", "Rival", "Captor", "Antagonistic"]
+                      .filter((t) => !myInterests.includes(t))
+                      .map((tag) => (
+                        <button
+                          key={tag}
+                          onClick={() => saveInterests([...myInterests, tag])}
+                          className="px-3.5 py-1.5 rounded-full bg-[#18181b] border border-white/[0.02] text-white/60 hover:text-white hover:bg-white/5 text-[11px] font-bold cursor-pointer transition"
+                        >
+                          {tag}
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </motion.div>
   );
 }
@@ -1181,7 +1908,8 @@ function ChatView({
   onDownloadCharacter,
   onDeleteDownloadedCharacter,
   onSelectCreator,
-  creators = []
+  creators = [],
+  onUserMessage
 }: {
   characters: Character[],
   archivedOnly?: boolean,
@@ -1198,17 +1926,37 @@ function ChatView({
   onDownloadCharacter: (charId: string) => Promise<void>,
   onDeleteDownloadedCharacter: (charId: string) => Promise<void>,
   onSelectCreator?: (creator: Creator) => void,
-  creators?: Creator[]
+  creators?: Creator[],
+  onUserMessage?: () => void
 }) {
   const { id: conversationId } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isGenerating, setIsGenerating] = useState(false);
-  const isGeneratingRef = useRef(false);
   const [activeAlertCategory, setActiveAlertCategory] = useState<HelpAlertCategory>(null);
   const [alertDismissedConvs, setAlertDismissedConvs] = useState<string[]>([]);
   const lastFetchedConvIdRef = useRef<string | null>(null);
   const prevConversationIdRef = useRef<string | undefined>(undefined);
+  const [modelStatus, setModelStatusState] = useState<any>(null);
+  const setModelStatus = (status: any) => {
+    setModelStatusState(status);
+    if (status && typeof status === "object") {
+      localStorage.setItem("klie.localModelDownloaded", status.installed ? "true" : "false");
+    } else if (typeof status === "string" && status.includes("installed")) {
+      localStorage.setItem("klie.localModelDownloaded", "true");
+    } else {
+      localStorage.setItem("klie.localModelDownloaded", "false");
+    }
+    window.dispatchEvent(new Event("storage"));
+  };
+
+  useEffect(() => {
+    if (isTauriRuntime()) {
+      invoke<any>("get_model_status")
+        .then(setModelStatus)
+        .catch(err => console.warn("Failed to get model status", err));
+    }
+  }, []);
 
   useEffect(() => {
     const prevId = prevConversationIdRef.current;
@@ -1245,7 +1993,7 @@ function ChatView({
         if (list) {
           const filtered = list
             .map(mapLocalCharToCamel)
-            .filter(c => !c.id.includes("_conv-") && c.isDownloaded === true);
+            .filter(c => !c.id.includes("_conv-") && (c.isDownloaded === true || c.isPrivate === true));
           setLocalCharacters(filtered);
         }
       })
@@ -1256,10 +2004,48 @@ function ChatView({
   const character = useMemo(() => {
     if (!activeConversation) return null;
     const baseId = activeConversation.characterId.includes('_conv-') ? activeConversation.characterId.split('_conv-')[0] : activeConversation.characterId;
-    return characters.find(c => c.id === baseId) || null;
-  }, [characters, activeConversation]);
+    return characters.find(c => c.id === baseId) || localCharacters.find(c => c.id === baseId) || null;
+  }, [characters, localCharacters, activeConversation]);
 
   const targetCharId = activeConversation?.characterId || character?.id;
+
+  // Self-healing: if the active character has no systemPrompt, fetch it from the server and cache it locally
+  useEffect(() => {
+    if (!character || !currentUser) return;
+    if (character.systemPrompt && character.systemPrompt.trim() !== "") return;
+
+    const baseId = character.id;
+    console.log(`[SYSTEM_PROMPT] Character ${character.name} (${baseId}) has empty systemPrompt. Fetching repair from server...`);
+    
+    fetch(`${API_URL}/api/desktop/characters/${baseId}`, {
+      headers: {
+        "Authorization": `Bearer ${currentUser.sessionToken}`,
+      }
+    })
+    .then(res => {
+      if (!res.ok) throw new Error(`HTTP error ${res.status}`);
+      return res.json();
+    })
+    .then(data => {
+      if (data && data.systemPrompt) {
+        console.log(`[SYSTEM_PROMPT] Successfully retrieved systemPrompt for ${character.name}. Updating state and SQLite cache.`);
+        
+        // Update states
+        setCharacters(prev => prev.map(c => c.id === baseId ? { ...c, systemPrompt: data.systemPrompt } : c));
+        setLocalCharacters(prev => prev.map(c => c.id === baseId ? { ...c, systemPrompt: data.systemPrompt } : c));
+        
+        // Update SQLite cache
+        const updatedChar = { ...character, systemPrompt: data.systemPrompt };
+        invoke("cache_character", { character: mapCamelToLocal(updatedChar) })
+          .catch(e => console.warn("[SYSTEM_PROMPT] Failed to cache repaired character in SQLite:", e));
+      } else {
+        console.warn(`[SYSTEM_PROMPT] Server returned no systemPrompt for ${character.name}.`);
+      }
+    })
+    .catch(err => {
+      console.error("[SYSTEM_PROMPT] Repair fetch failed:", err);
+    });
+  }, [character, currentUser]);
 
   // Listen to incoming real-time Discord messages to update the active chat UI in real-time
   useEffect(() => {
@@ -1571,7 +2357,7 @@ function ChatView({
   };
 
   const handleSend = useCallback(async (text: string, rawTextWithDirectives?: string) => {
-    if (!character || isGeneratingRef.current) return;
+    if (!character || isGenerating) return;
     const charId = targetCharId || character.id;
 
     // Check if it's a rewrite command
@@ -1591,7 +2377,6 @@ function ChatView({
     }
 
     setIsGenerating(true);
-    isGeneratingRef.current = true;
 
     try {
       let aiResponse = "";
@@ -1604,6 +2389,8 @@ function ChatView({
         if (cat) {
           setActiveAlertCategory(cat);
         }
+        // Maybe prompt for feedback after chat interaction
+        onUserMessage?.();
       } else if (!isSkip) {
         // Remove last AI message locally to "rewrite" it
         setMessages(prev => {
@@ -1611,6 +2398,7 @@ function ChatView({
           if (copy[copy.length - 1]?.role === "ai") copy.pop();
           return copy;
         });
+        await invoke("delete_last_ai_message", { characterId: charId, conversationId }).catch((err) => console.warn("Failed to delete last AI message:", err));
       }
 
       // 2. Append an empty AI bubble for streaming
@@ -1634,16 +2422,74 @@ function ChatView({
       // 4. Start backend inference
       const reqQuant = (typeof window !== "undefined" && window.localStorage.getItem("klie.selectedQuant")) || "Q4_K_M";
       const reqContext = (typeof window !== "undefined" && window.localStorage.getItem("klie.selectedContext")) || "8K";
+      const isEngineCloud = (typeof window !== "undefined" && window.localStorage.getItem("klie.aiEngine")) === "cloud";
+      const cloudProvider = isEngineCloud ? (typeof window !== "undefined" && userStorage.getItem("klie.cloudAIProvider")) || undefined : undefined;
+      const cloudApiKey = isEngineCloud ? (typeof window !== "undefined" && userStorage.getItem("klie.cloudAIKey")) || undefined : undefined;
 
-      if (isRewrite || rewritePrompt) {
+        if (isRewrite || rewritePrompt) {
+        let rewriteMsg = rewritePrompt ? `Rewrite your last message but follow this: ${rewritePrompt}` : "Rewrite your last message differently.";
+        const selectedStyle = (typeof window !== "undefined" && window.localStorage.getItem("klie.responseStyle")) || "normale";
+        if (selectedStyle === 'breve') {
+          rewriteMsg += "\n\n[System Directive: Your response MUST be extremely short. Limit: strictly maximum 1 very short sentence (10-15 words max).]";
+        } else if (selectedStyle === 'normale') {
+          rewriteMsg += "\n\n[System Directive: Your response MUST be brief. Limit: strictly maximum 1 or 2 short sentences.]";
+        } else if (selectedStyle === 'dettagliato') {
+          rewriteMsg += "\n\n[System Directive: Your response MUST be medium in length. Limit: strictly maximum 1 or 2 paragraphs. Do not write a long, detailed, or overly verbose response.]";
+        }
+
+        // TPM guard — block before API call to avoid charges
+        if (isEngineCloud && cloudProvider) {
+          const est = Math.ceil(rewriteMsg.length / 4) + 600;
+          const key = `klie.tpmCounter:${cloudProvider}`;
+          try {
+            const limits: Record<string, number> = { gemini: 250000, cerebras: 30000, groq: 6000, openrouter: 20000, openai: 200000, anthropic: 30000, sambanova: 200000, together: 60000, mistral: 30000, deepseek: 60000, fireworks: 60000, novita: 60000, huggingface: 10000, xai: 30000, deepinfra: 30000, cohere: 30000, perplexity: 20000, cloudflare: 30000, ollama: 999999 };
+            const limit = limits[cloudProvider] ?? 20000;
+            const now = Date.now();
+            let arr: { ts: number; tokens: number }[] = [];
+            try { arr = JSON.parse(localStorage.getItem(key) || "[]"); } catch { arr = []; }
+            arr = arr.filter(e => now - e.ts < 60000);
+            const used = arr.reduce((a, e) => a + e.tokens, 0);
+            if (used + est > limit) {
+              const oldest = arr.length ? Math.min(...arr.map(e => e.ts)) : now;
+              const waitSec = Math.ceil((60000 - (now - oldest)) / 1000);
+              setMessages(prev => {
+                if (prev.length === 0) return prev;
+                const last = prev[prev.length - 1];
+                if (last.role !== "ai") return prev;
+                return [...prev.slice(0, -1), { ...last, content: `⚠️ Limit reached for ${cloudProvider} (${used}/${limit} TPM). Blocked to avoid charges. Wait ~${Math.max(5, waitSec)}s or switch to ★ Recommended Gemini/Cerebras or Local AI. No fee charged.` }];
+              });
+              return;
+            }
+            arr.push({ ts: now, tokens: est });
+            localStorage.setItem(key, JSON.stringify(arr));
+            // RPD guard for free pools
+            const rpdLimits: Record<string, number> = { openrouter: 50, huggingface: 50, groq: 1000 };
+            const rpdLimit = rpdLimits[cloudProvider];
+            if (rpdLimit) {
+              const dayKey = `klie.rpdCounter:${cloudProvider}:${new Date().toISOString().slice(0,10)}`;
+              const cnt = parseInt(localStorage.getItem(dayKey) || "0", 10);
+              if (cnt >= rpdLimit) {
+                setMessages(prev => {
+                  const last = prev[prev.length - 1];
+                  return [...prev.slice(0, -1), { ...last, content: `⚠️ Daily limit reached for ${cloudProvider} (${cnt}/${rpdLimit}/day). Blocked to avoid charges. Try tomorrow or switch provider.` }];
+                });
+                return;
+              }
+              localStorage.setItem(dayKey, String(cnt + 1));
+            }
+          } catch {}
+        }
+
         aiResponse = await invoke<string>("run_inference", {
           characterId: charId,
           conversationId,
-          userMessage: rewritePrompt ? `Rewrite your last message but follow this: ${rewritePrompt}` : "Rewrite your last message differently.",
+          userMessage: rewriteMsg,
           userPersona: getFormattedUserPersona(),
           onToken: onTokenChannel,
           quant: reqQuant,
           contextSize: reqContext,
+          cloudProvider,
+          cloudApiKey,
         });
       } else {
         // Trigger targeted sync in background via Rust
@@ -1654,14 +2500,70 @@ function ChatView({
           invoke('queue_sync', { characterId: charId }).catch((err) => console.warn("Queuing sync failed:", err));
         }
 
+        let finalUserMsg = isSkip ? "..." : (rawTextWithDirectives || text);
+        if (isSkip || !rawTextWithDirectives) {
+          const selectedStyle = (typeof window !== "undefined" && window.localStorage.getItem("klie.responseStyle")) || "normale";
+          if (selectedStyle === 'breve') {
+            finalUserMsg += "\n\n[System Directive: Your response MUST be extremely short. Limit: strictly maximum 1 very short sentence (10-15 words max).]";
+          } else if (selectedStyle === 'normale') {
+            finalUserMsg += "\n\n[System Directive: Your response MUST be brief. Limit: strictly maximum 1 or 2 short sentences.]";
+          } else if (selectedStyle === 'dettagliato') {
+            finalUserMsg += "\n\n[System Directive: Your response MUST be medium in length. Limit: strictly maximum 1 or 2 paragraphs. Do not write a long, detailed, or overly verbose response.]";
+          }
+        }
+
+        // TPM guard — block before API call to avoid charges (same as rewrite branch)
+        if (isEngineCloud && cloudProvider) {
+          const est = Math.ceil(finalUserMsg.length / 4) + 800;
+          const key = `klie.tpmCounter:${cloudProvider}`;
+          try {
+            const limits: Record<string, number> = { gemini: 250000, cerebras: 30000, groq: 6000, openrouter: 20000, openai: 200000, anthropic: 30000, sambanova: 200000, together: 60000, mistral: 30000, deepseek: 60000, fireworks: 60000, novita: 60000, huggingface: 10000, xai: 30000, deepinfra: 30000, cohere: 30000, perplexity: 20000, cloudflare: 30000, ollama: 999999 };
+            const limit = limits[cloudProvider] ?? 20000;
+            const now = Date.now();
+            let arr: { ts: number; tokens: number }[] = [];
+            try { arr = JSON.parse(localStorage.getItem(key) || "[]"); } catch { arr = []; }
+            arr = arr.filter(e => now - e.ts < 60000);
+            const used = arr.reduce((a, e) => a + e.tokens, 0);
+            if (used + est > limit) {
+              const oldest = arr.length ? Math.min(...arr.map(e => e.ts)) : now;
+              const waitSec = Math.ceil((60000 - (now - oldest)) / 1000);
+              setMessages(prev => {
+                if (prev.length === 0) return prev;
+                const last = prev[prev.length - 1];
+                if (last.role !== "ai") return prev;
+                return [...prev.slice(0, -1), { ...last, content: `⚠️ Limit reached for ${cloudProvider} (${used}/${limit} TPM). Blocked to avoid charges. Wait ~${Math.max(5, waitSec)}s or switch to ★ Recommended Gemini/Cerebras or Local AI. No fee charged.` }];
+              });
+              return;
+            }
+            arr.push({ ts: now, tokens: est });
+            localStorage.setItem(key, JSON.stringify(arr));
+            const rpdLimits: Record<string, number> = { openrouter: 50, huggingface: 50, groq: 1000 };
+            const rpdLimit = rpdLimits[cloudProvider];
+            if (rpdLimit) {
+              const dayKey = `klie.rpdCounter:${cloudProvider}:${new Date().toISOString().slice(0,10)}`;
+              const cnt = parseInt(localStorage.getItem(dayKey) || "0", 10);
+              if (cnt >= rpdLimit) {
+                setMessages(prev => {
+                  const last = prev[prev.length - 1];
+                  return [...prev.slice(0, -1), { ...last, content: `⚠️ Daily limit reached for ${cloudProvider} (${cnt}/${rpdLimit}/day). Blocked to avoid charges. Try tomorrow or switch provider.` }];
+                });
+                return;
+              }
+              localStorage.setItem(dayKey, String(cnt + 1));
+            }
+          } catch {}
+        }
+
         aiResponse = await invoke<string>("run_inference", {
           characterId: charId,
           conversationId,
-          userMessage: isSkip ? "..." : (rawTextWithDirectives || text),
+          userMessage: finalUserMsg,
           userPersona: getFormattedUserPersona(),
           onToken: onTokenChannel,
           quant: reqQuant,
           contextSize: reqContext,
+          cloudProvider,
+          cloudApiKey,
         });
       }
 
@@ -1697,12 +2599,21 @@ function ChatView({
       }
 
     } catch (err) {
-      console.error("[RUN_INFERENCE ERROR]", err);
+      console.error("Cloud chat error:", err);
+      const errMsg = String(err);
+      setMessages(prev => {
+        const copy = [...prev];
+        if (copy.length > 0 && copy[copy.length - 1].role === "ai") {
+          copy[copy.length - 1] = { role: "ai", content: `⚠️ Error: ${errMsg}` };
+        } else {
+          copy.push({ role: "ai", content: `⚠️ Error: ${errMsg}` });
+        }
+        return copy;
+      });
     } finally {
       setIsGenerating(false);
-      isGeneratingRef.current = false;
     }
-  }, [character, targetCharId, conversationId, currentUser, setConversations, loadMemory, loadLocations]);
+  }, [character, targetCharId, conversationId, currentUser, setConversations, isGenerating, loadMemory, loadLocations]);
 
 
 
@@ -1760,7 +2671,7 @@ function ChatView({
       const char = allCharacters.find(c => c.id === baseId);
       return {
         id: conv.id,
-        name: char?.name || "Unknown",
+        name: char?.name || "User",
         avatarUrl: char?.imageUrl,
         lastMessage: conv.lastMessage,
         greeting: char?.greeting,
@@ -1780,6 +2691,14 @@ function ChatView({
         botsHistory={bots}
         onSend={handleSend}
         onSelectBot={(id: string) => navigate(`/chat/${id}`)}
+        isGenerating={isGenerating}
+        voiceEnabled={modelStatus?.filename?.toLowerCase().includes("gemma-4") || modelStatus?.repo?.toLowerCase().includes("gemma-4")}
+        onEditLastAiMessage={async (newContent: string) => {
+          const charId = targetCharId || character?.id;
+          if (charId && conversationId) {
+            await invoke("edit_last_ai_message", { characterId: charId, conversationId, newContent });
+          }
+        }}
 
         listOnly={false}
         archivedOnly={archivedOnly}
@@ -1806,6 +2725,9 @@ function ChatView({
           dummyChan.onmessage = () => { };
           const reqQuant = (typeof window !== "undefined" && window.localStorage.getItem("klie.selectedQuant")) || "Q4_K_M";
           const reqContext = (typeof window !== "undefined" && window.localStorage.getItem("klie.selectedContext")) || "8K";
+          const isEngineCloud = (typeof window !== "undefined" && window.localStorage.getItem("klie.aiEngine")) === "cloud";
+          const cloudProvider = isEngineCloud ? (typeof window !== "undefined" && userStorage.getItem("klie.cloudAIProvider")) || undefined : undefined;
+          const cloudApiKey = isEngineCloud ? (typeof window !== "undefined" && userStorage.getItem("klie.cloudAIKey")) || undefined : undefined;
           return await invoke<string>("run_inference", {
             characterId,
             conversationId,
@@ -1814,6 +2736,8 @@ function ChatView({
             onToken: dummyChan,
             quant: reqQuant,
             contextSize: reqContext,
+            cloudProvider,
+            cloudApiKey,
           });
         }}
         onSaveLocalMessage={async (characterId, conversationId, role, content) => {
@@ -1835,7 +2759,7 @@ function ChatView({
         onTalkOnDiscord={(botName: string) => {
           const foundChar = allCharacters.find(c => c.name.toLowerCase() === botName.toLowerCase());
           const botId = foundChar?.id || "fallback";
-          const botBrowserUrl = `https://revtechcompany.com/characters/${botId}`;
+          const botBrowserUrl = `${API_URL}/characters/${botId}`;
 
           // Open the Bot Profile safely via standard Tauri opener in a single clean call
           openUrl(botBrowserUrl);
@@ -1844,23 +2768,21 @@ function ChatView({
       <AnimatePresence>
         {activeAlertCategory && (
           <motion.div
-            initial={{ opacity: 0, x: 50, scale: 0.95 }}
-            animate={{ opacity: 1, x: 0, scale: 1 }}
-            exit={{ opacity: 0, x: 50, scale: 0.95 }}
+            initial={{ opacity: 0, y: 20, scale: 0.95 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 20, scale: 0.95 }}
             transition={{ type: "spring", stiffness: 300, damping: 25 }}
-            className="absolute top-20 right-4 z-[9999] w-[320px] md:w-[360px] overflow-hidden rounded-2xl bg-surface-800/90 border border-rose-500/35 shadow-2xl p-4 backdrop-blur-md"
+            className="absolute bottom-24 left-1/2 -translate-x-1/2 z-[9999] w-[90%] max-w-[580px] overflow-hidden rounded-[28px] bg-[#0c0909]/95 border border-[#3e1717] shadow-[0_0_50px_rgba(220,38,38,0.15)] p-6 backdrop-blur-lg"
           >
-            <div className="flex items-start gap-3">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-rose-500/10 text-rose-400">
-                <svg className="h-4.5 w-4.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                </svg>
+            <div className="flex items-start gap-4">
+              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[#2f1212]">
+                {/* Dark circular emblem badge on the left */}
               </div>
-              <div className="flex-grow text-left space-y-1">
-                <h4 className="text-sm font-bold text-text-high leading-none">
+              <div className="flex-grow text-left space-y-1.5 pr-2">
+                <h4 className="text-lg font-bold text-white tracking-wide">
                   {activeAlertCategory === "self_harm" ? "Need Support?" : "Safety & Legality Warning"}
                 </h4>
-                <p className="text-[11px] text-text-muted leading-relaxed">
+                <p className="text-sm text-zinc-400 leading-relaxed font-normal">
                   {activeAlertCategory === "self_harm" 
                     ? "If you or someone you know is going through a difficult time or having thoughts of self-harm, please know that you are not alone. Free, confidential support is available 24/7. Contact the Suicide & Crisis Lifeline by calling or texting 988 (USA/Canada), 111 (UK), or your local emergency services (like 112)."
                     : "Please ensure your interactions comply with local laws and safety standards. If you are experiencing dangerous situations, coercion, or witness illegal activities, support is available. Contact your local emergency services (like 911 or 112) or professional safety hotlines for guidance."
@@ -1875,7 +2797,7 @@ function ChatView({
                     setAlertDismissedConvs(prev => [...prev, conversationId]);
                   }
                 }}
-                className="rounded-full p-1 hover:bg-white/10 text-text-muted hover:text-white transition cursor-pointer leading-none"
+                className="text-zinc-500 hover:text-white transition cursor-pointer text-lg p-1"
               >
                 ✕
               </button>
@@ -1891,6 +2813,7 @@ function CreatorsView({
   creators,
   currentUser,
   createdCharacters,
+  allCharacters,
   onCreateCharacter,
   onOpenCharacter,
   onDeleteCharacter,
@@ -1902,6 +2825,7 @@ function CreatorsView({
   creators: Creator[];
   currentUser: SessionUser;
   createdCharacters: Character[];
+  allCharacters: Character[];
   onCreateCharacter: (form: CreatorFormState) => void;
   onOpenCharacter: (id: string) => void;
   onDeleteCharacter: (ids: string[]) => Promise<void>;
@@ -1911,14 +2835,37 @@ function CreatorsView({
   onUpdateCharacter?: (id: string, updates: Partial<Character>) => Promise<void>;
 }) {
   const [form, setForm] = useState<CreatorFormState>(defaultCreatorForm);
+  const [showRedLightTooltip, setShowRedLightTooltip] = useState(false);
+  const [showEditRedLightTooltip, setShowEditRedLightTooltip] = useState(false);
   const [activeTrait, setActiveTrait] = useState<"hair" | "eye" | "skin">("hair");
   const [activeSubTrait, setActiveSubTrait] = useState<"hair" | "eye" | "skin">("hair");
   const [importUrl, setImportUrl] = useState("");
+  const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!form.image) {
+      setImagePreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(form.image);
+    setImagePreviewUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [form.image]);
   const [isImporting, setIsImporting] = useState(false);
   const [creatorViewMode, setCreatorViewMode] = useState<"select" | "import" | "create">("select");
+  const [searchParams] = useSearchParams();
+  const modeParam = searchParams.get("mode");
+  useEffect(() => {
+    if (modeParam === "create" || modeParam === "import" || modeParam === "select") {
+      setCreatorViewMode(modeParam);
+    }
+  }, [modeParam]);
 
   const [formError, setFormError] = useState("");
   const [step, setStep] = useState(1);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showCreateMenu, setShowCreateMenu] = useState(false);
   const totalSteps = 8;
   const myCharacters = createdCharacters;
 
@@ -1987,11 +2934,17 @@ function CreatorsView({
   });
   const [newChipText, setNewChipText] = useState("");
 
-  const defaultPersonalityChips = [
-    "Friendly", "Mysterious", "Seductive", "Shy", "Aggressive",
-    "Funny", "Smart", "Rebellious", "Loyal", "Tsundere",
-    "Kuudere", "Yandere", "Teasing", "Sarcastic"
-  ];
+  const defaultPersonalityChips = (currentUser?.redLightEnabled !== false)
+    ? [
+        "Friendly", "Mysterious", "Seductive", "Shy", "Aggressive",
+        "Funny", "Smart", "Rebellious", "Loyal", "Tsundere",
+        "Kuudere", "Yandere", "Teasing", "Sarcastic"
+      ]
+    : [
+        "Friendly", "Mysterious", "Shy", "Aggressive",
+        "Funny", "Smart", "Rebellious", "Loyal", "Tsundere",
+        "Kuudere", "Sarcastic"
+      ];
 
   const selectedChips = form.personality ? form.personality.split(",").map(t => t.trim()).filter(Boolean) : [];
 
@@ -2012,6 +2965,11 @@ function CreatorsView({
   const handleAddCustomChip = () => {
     const text = newChipText.trim();
     if (!text) return;
+    if (currentUser?.redLightEnabled === false && checkRedFunction(text)) {
+      alert("Red Light mode is disabled. Restricted tags are not allowed.");
+      setNewChipText("");
+      return;
+    }
     if (customChips.includes(text) || defaultPersonalityChips.includes(text)) {
       setNewChipText("");
       return;
@@ -2064,6 +3022,12 @@ function CreatorsView({
     if (!newPlaceDesc.trim()) {
       setFormError("Description is required for the place.");
       return;
+    }
+    if (currentUser?.redLightEnabled === false) {
+      if (checkRedFunction(newPlaceName) || checkRedFunction(newPlaceDesc)) {
+        setFormError("Contains restricted language. Please enable Red Light mode or remove restricted content.");
+        return;
+      }
     }
     setPlaces(prev => [...prev, { name: newPlaceName.trim(), description: newPlaceDesc.trim() }]);
     setNewPlaceName("");
@@ -2131,9 +3095,16 @@ function CreatorsView({
     greeting: "",
     isSFW: true,
     isWorld: false,
+    isPrivate: false,
   });
 
-  const selectedEditChips = editForm.personality ? editForm.personality.split(",").map(t => t.trim()).filter(Boolean) : [];
+  const selectedEditChips = editForm.personality
+    ? Array.isArray(editForm.personality)
+      ? editForm.personality
+      : typeof editForm.personality === "string"
+        ? editForm.personality.split(",").map(t => t.trim()).filter(Boolean)
+        : []
+    : [];
 
   const toggleEditChip = (chip: string) => {
     let updated: string[];
@@ -2158,13 +3129,14 @@ function CreatorsView({
           shortDescription: char.shortDescription || "",
           description: char.description ? char.description.split("---[")[0].trim() : "",
           sex: char.sex || "",
-          personality: char.personality || "",
+          personality: Array.isArray(char.personality) ? char.personality.join(", ") : (char.personality || ""),
           clothes: char.clothes || "",
           body: char.body || "",
           gadgets: char.gadgets || "",
           greeting: char.greeting || "",
           isSFW: char.isSFW !== false,
           isWorld: !!char.isWorld,
+          isPrivate: char.id.startsWith("private-") || !!char.isPrivate,
         });
       };
 
@@ -2197,6 +3169,21 @@ function CreatorsView({
     if (!newSubPersonality.trim()) {
       setFormError("Personality/description is required for the supporting character.");
       return;
+    }
+    if (currentUser?.redLightEnabled === false) {
+      const subFieldsToCheck = [
+        newSubName,
+        newSubPersonality,
+        newSubClothes,
+        newSubBody,
+        newSubGadgets,
+        newSubGreeting,
+        newSubSex
+      ];
+      if (subFieldsToCheck.some(checkRedFunction)) {
+        setFormError("Contains restricted language. Please enable Red Light mode or remove restricted content.");
+        return;
+      }
     }
 
     const attributes = [
@@ -2242,6 +3229,52 @@ function CreatorsView({
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] || null;
+    if (file && currentUser?.redLightEnabled === false) {
+      if (checkRedFunction(file.name)) {
+        alert("Red Light mode is disabled. Uploading restricted images is not allowed.");
+        e.target.value = "";
+        return;
+      }
+      const img = new Image();
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        img.src = event.target?.result as string;
+      };
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 100;
+        canvas.height = 100;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, 100, 100);
+          try {
+            const imgData = ctx.getImageData(0, 0, 100, 100).data;
+            let skinPixels = 0;
+            const totalPixels = 10000;
+            for (let i = 0; i < imgData.length; i += 4) {
+              const r = imgData[i];
+              const g = imgData[i+1];
+              const b = imgData[i+2];
+              const max = Math.max(r, g, b);
+              const min = Math.min(r, g, b);
+              if (r > 95 && g > 40 && b > 20 && (max - min > 15) && Math.abs(r - g) > 15 && r > g && r > b) {
+                skinPixels++;
+              }
+            }
+            const skinRatio = skinPixels / totalPixels;
+            if (skinRatio > 0.60) {
+              alert("Red Light mode is disabled. Uploading potential restricted images is not allowed.");
+              e.target.value = "";
+              setForm(prev => ({ ...prev, image: null }));
+              return;
+            }
+          } catch (err) {
+            console.error("Heuristic check failed:", err);
+          }
+        }
+      };
+      reader.readAsDataURL(file);
+    }
     setForm(prev => ({ ...prev, image: file }));
   };
 
@@ -2256,11 +3289,17 @@ function CreatorsView({
         imageMimeType: string; 
       };
       
+      let cleanName = data.name || form.name;
+      cleanName = cleanName.replace(/^(CHAI WEB\s*\|\s*)?Chat with\s+/gi, "").trim();
+      cleanName = cleanName.replace(/\s+on Emochi\s*\|.*$/gi, "").trim();
+      cleanName = cleanName.replace(/\s*\|.*$/gi, "").trim();
+      cleanName = cleanName.replace(/\s+on Emochi\s*$/gi, "").trim();
+
       setForm(prev => ({
         ...prev,
-        name: data.name || prev.name,
-        description: data.description || prev.description,
-        shortDescription: data.description || prev.shortDescription,
+        name: cleanName,
+        description: "",
+        shortDescription: "",
       }));
 
       if (data.imageBase64) {
@@ -2284,6 +3323,23 @@ function CreatorsView({
     if (!form.name.trim()) {
       setFormError("Name is required.");
       return;
+    }
+    if (currentUser?.redLightEnabled === false) {
+      const fieldsToCheck = [
+        form.name,
+        form.shortDescription,
+        form.description,
+        form.personality,
+        form.greeting,
+        form.clothes,
+        form.body,
+        form.gadgets,
+        form.sex
+      ];
+      if (fieldsToCheck.some(checkRedFunction)) {
+        setFormError("Contains restricted language. Please enable Red Light mode or remove restricted content.");
+        return;
+      }
     }
     if (form.name.trim().length > 32) {
       setFormError("Name must be maximum 32 characters.");
@@ -2409,31 +3465,49 @@ function CreatorsView({
                           <option value="gay">Gay</option>
                           <option value="lesbian">Lesbian</option>
                           <option value="pansexual">Pansexual</option>
-                          <option value="futanari">Futanari</option>
+                          {currentUser?.redLightEnabled !== false && <option value="futanari">Futanari</option>}
                           <option value="non-binary">Non-binary</option>
                           <option value="other">Other</option>
                         </select>
                       </label>
 
-                      <div className="flex items-center justify-between p-4 rounded-2xl bg-surface-900/25 ring-1 ring-border-subtle/10 gap-4">
-                        <div className="flex-1 min-w-0">
-                          <span className="text-xs font-semibold text-text-high block">Turn on NSFW mode</span>
-                          <p className="text-[10px] text-text-muted mt-1 leading-normal">Enable mature or unfiltered content for this chatbot.</p>
+                      {currentUser?.redLightEnabled !== false && (
+                        <div className="flex items-center justify-between p-4 rounded-2xl bg-surface-900/25 ring-1 ring-border-subtle/10 gap-4">
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center gap-1.5 relative">
+                              <span className="text-xs font-semibold text-text-high block">Turn on Red Light mode</span>
+                              <button
+                                type="button"
+                                onClick={() => setShowEditRedLightTooltip(!showEditRedLightTooltip)}
+                                onMouseEnter={() => setShowEditRedLightTooltip(true)}
+                                onMouseLeave={() => setShowEditRedLightTooltip(false)}
+                                className="text-text-muted hover:text-text-high text-[10px] bg-white/5 w-4 h-4 rounded-full flex items-center justify-center font-bold border border-white/10 cursor-pointer"
+                              >
+                                ?
+                              </button>
+                              {showEditRedLightTooltip && (
+                                <div className="absolute left-0 top-6 z-50 w-64 p-2.5 rounded-xl bg-surface-950/95 text-text-high border border-white/10 text-[10px] leading-relaxed shadow-xl backdrop-blur-md">
+                                  If you don't know what it is, look in the website FAQ.
+                                </div>
+                              )}
+                            </div>
+                            <p className="text-[10px] text-text-muted mt-1 leading-normal">Enable Red Light or unfiltered content for this chatbot.</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setEditForm(prev => ({ ...prev, isSFW: !prev.isSFW }))}
+                            className={`relative h-6 w-11 rounded-full transition-colors duration-200 cursor-pointer flex-shrink-0 ${
+                              !editForm.isSFW ? "bg-[#34C759]" : "bg-[#39393D]"
+                            }`}
+                          >
+                            <motion.span
+                              animate={{ x: !editForm.isSFW ? 20 : 0 }}
+                              transition={{ type: "spring", stiffness: 700, damping: 40 }}
+                              className="absolute top-[2px] left-[2px] h-5 w-5 rounded-full bg-white shadow-md"
+                            />
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => setEditForm(prev => ({ ...prev, isSFW: !prev.isSFW }))}
-                          className={`relative h-6 w-11 rounded-full transition-colors duration-200 cursor-pointer flex-shrink-0 ${
-                            !editForm.isSFW ? "bg-[#34C759]" : "bg-[#39393D]"
-                          }`}
-                        >
-                          <motion.span
-                            animate={{ x: !editForm.isSFW ? 20 : 0 }}
-                            transition={{ type: "spring", stiffness: 700, damping: 40 }}
-                            className="absolute top-[2px] left-[2px] h-5 w-5 rounded-full bg-white shadow-md"
-                          />
-                        </button>
-                      </div>
+                      )}
 
                       <div className="flex items-center justify-between p-4 rounded-2xl bg-surface-900/25 ring-1 ring-border-subtle/10 gap-4">
                         <div className="flex-1 min-w-0">
@@ -2449,6 +3523,27 @@ function CreatorsView({
                         >
                           <motion.span
                             animate={{ x: editForm.isWorld ? 20 : 0 }}
+                            transition={{ type: "spring", stiffness: 700, damping: 40 }}
+                            className="absolute top-[2px] left-[2px] h-5 w-5 rounded-full bg-white shadow-md"
+                          />
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between p-4 rounded-2xl bg-surface-900/25 ring-1 ring-border-subtle/10 gap-4">
+                        <div className="flex-1 min-w-0">
+                          <span className="text-xs font-semibold text-text-high block">Private Character</span>
+                          <p className="text-[10px] text-text-muted mt-1 leading-normal">Save to local device only. Bypasses cloud servers.</p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={editingCharacter?.id ? editingCharacter.id.startsWith("private-") : false}
+                          onClick={() => setEditForm(prev => ({ ...prev, isPrivate: !prev.isPrivate }))}
+                          className={`relative h-6 w-11 rounded-full transition-colors duration-200 cursor-pointer flex-shrink-0 ${
+                            editForm.isPrivate ? "bg-[#34C759]" : "bg-[#39393D]"
+                          }`}
+                        >
+                          <motion.span
+                            animate={{ x: editForm.isPrivate ? 20 : 0 }}
                             transition={{ type: "spring", stiffness: 700, damping: 40 }}
                             className="absolute top-[2px] left-[2px] h-5 w-5 rounded-full bg-white shadow-md"
                           />
@@ -2679,7 +3774,13 @@ function CreatorsView({
                           alert("Long description must be maximum 1000 characters.");
                           return;
                         }
-                        const selectedEditChips = editForm.personality ? editForm.personality.split(",").map(t => t.trim()).filter(Boolean) : [];
+                        const selectedEditChips = editForm.personality
+                          ? Array.isArray(editForm.personality)
+                            ? editForm.personality
+                            : typeof editForm.personality === "string"
+                              ? editForm.personality.split(",").map(t => t.trim()).filter(Boolean)
+                              : []
+                          : [];
                         if (selectedEditChips.length > 7) {
                           alert("Personality must be maximum 7 tags.");
                           return;
@@ -2732,7 +3833,15 @@ function CreatorsView({
                     <input
                       type="text"
                       value={importUrl}
-                      onChange={(e) => setImportUrl(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        const urlMatch = val.match(/https?:\/\/[^\s]+/);
+                        if (urlMatch) {
+                          setImportUrl(urlMatch[0]);
+                        } else {
+                          setImportUrl(val);
+                        }
+                      }}
                       placeholder="Paste Chai / C.AI link here..."
                       className="flex-1 rounded-xl bg-surface-900/45 px-4 py-2.5 text-sm text-text-high outline-none ring-1 ring-border-subtle/20 focus:ring-primary-500/50"
                     />
@@ -2751,9 +3860,9 @@ function CreatorsView({
                   <div className="mt-6 p-4 rounded-2xl bg-surface-900/40 border border-white/[0.05] space-y-4 animate-fade-in text-left">
                     <div className="text-[10px] font-bold text-primary-400 uppercase tracking-wider">Import Preview</div>
                     <div className="flex gap-4 items-center">
-                      {form.image ? (
+                      {imagePreviewUrl ? (
                         <img
-                          src={URL.createObjectURL(form.image)}
+                          src={imagePreviewUrl}
                           alt="Imported preview"
                           className="w-16 h-16 rounded-xl object-cover ring-1 ring-white/10"
                         />
@@ -2771,15 +3880,8 @@ function CreatorsView({
                     <div className="flex gap-2 pt-2 border-t border-border-subtle/10">
                       <button
                         type="button"
-                        onClick={handleSubmit as any}
-                        className="flex-1 rounded-xl bg-primary-400 hover:bg-primary-300 text-black py-2.5 text-xs font-bold uppercase tracking-wider transition cursor-pointer"
-                      >
-                        Save & Create
-                      </button>
-                      <button
-                        type="button"
                         onClick={() => setCreatorViewMode("create")}
-                        className="flex-1 rounded-xl bg-surface-900 hover:bg-surface-900/80 text-text-high py-2.5 text-xs font-bold uppercase tracking-wider transition ring-1 ring-border-subtle/25 cursor-pointer"
+                        className="w-full rounded-xl bg-primary-400 hover:bg-primary-300 text-black py-2.5 text-xs font-bold uppercase tracking-wider transition cursor-pointer text-center"
                       >
                         Edit Details
                       </button>
@@ -2808,16 +3910,28 @@ function CreatorsView({
 
               {/* Stepper Progress Bar */}
               <div className="mb-6">
-                <div className="flex items-center justify-between text-xs text-text-muted mb-2">
-                  <span className="font-medium text-primary-400 uppercase tracking-wider">Step {step} of {totalSteps}</span>
-                  <span>{Math.round((step / totalSteps) * 100)}% Complete</span>
-                </div>
-                <div className="h-2 w-full rounded-full bg-surface-900/60 overflow-hidden ring-1 ring-border-subtle/10">
-                  <div
-                    className="h-full bg-gradient-to-r from-primary-500 to-purple-500 rounded-full transition-all duration-300"
-                    style={{ width: `${(step / totalSteps) * 100}%` }}
-                  />
-                </div>
+                {(() => {
+                  // Simple mode: steps 1,2,3,6 → display as 1,2,3,4
+                  // Advanced mode: all 8 steps
+                  const displayTotal = showAdvanced ? 8 : 4;
+                  const displayStep = showAdvanced
+                    ? step
+                    : step === 1 ? 1 : step === 2 ? 2 : step === 3 ? 3 : 4;
+                  return (
+                    <>
+                      <div className="flex items-center justify-between text-xs text-text-muted mb-2">
+                        <span className="font-medium text-primary-400 uppercase tracking-wider">Step {displayStep} of {displayTotal}</span>
+                        <span>{Math.round((displayStep / displayTotal) * 100)}% Complete</span>
+                      </div>
+                      <div className="h-2 w-full rounded-full bg-surface-900/60 overflow-hidden ring-1 ring-border-subtle/10">
+                        <div
+                          className="h-full bg-gradient-to-r from-primary-500 to-purple-500 rounded-full transition-all duration-300"
+                          style={{ width: `${(displayStep / displayTotal) * 100}%` }}
+                        />
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
 
               <form id="creator-form" className="space-y-4" onSubmit={handleSubmit}>
@@ -2829,10 +3943,10 @@ function CreatorsView({
                     <h4 className="font-display text-lg text-text-high">Choose Avatar</h4>
                     <p className="text-xs text-text-muted">Upload an image of your character to use as their profile picture.</p>
                     <div className="flex flex-col items-center justify-center p-6 rounded-2xl bg-surface-900/20 border border-dashed border-border-subtle/30 hover:border-primary-500/40 transition">
-                      {form.image ? (
+                      {form.image && imagePreviewUrl ? (
                         <div className="relative mb-4">
                           <img
-                            src={URL.createObjectURL(form.image)}
+                            src={imagePreviewUrl}
                             alt="Preview"
                             className="w-32 h-32 rounded-2xl object-cover ring-2 ring-primary-500/50 shadow-xl"
                           />
@@ -2888,7 +4002,7 @@ function CreatorsView({
                       </label>
 
                       <label className="block space-y-2" htmlFor="char-sex">
-                        <span className="text-xs text-text-muted">Sex / Gender Orientation</span>
+                        <span className="text-xs text-text-muted">Sex / Gender Orientation *</span>
                         <select
                           id="char-sex"
                           name="sex"
@@ -2902,32 +4016,50 @@ function CreatorsView({
                           <option value="gay">Gay</option>
                           <option value="lesbian">Lesbian</option>
                           <option value="pansexual">Pansexual</option>
-                          <option value="futanari">Futanari</option>
+                          {currentUser?.redLightEnabled !== false && <option value="futanari">Futanari</option>}
                           <option value="non-binary">Non-binary</option>
                           <option value="other">Other</option>
                         </select>
                       </label>
 
                       {/* NSFW sliding toggle switch */}
-                      <div className="flex items-center justify-between p-4 rounded-2xl bg-surface-900/25 ring-1 ring-border-subtle/10 gap-4">
-                        <div className="flex-1 min-w-0">
-                          <span className="text-xs font-semibold text-text-high block">Turn on NSFW mode</span>
-                          <p className="text-[10px] text-text-muted mt-1 leading-normal">Enable mature or unfiltered content for this chatbot.</p>
+                      {currentUser?.redLightEnabled !== false && (
+                        <div className="flex items-center justify-between p-4 rounded-2xl bg-surface-900/25 ring-1 ring-border-subtle/10 gap-4">
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center gap-1.5 relative">
+                              <span className="text-xs font-semibold text-text-high block">Turn on Red Light mode</span>
+                              <button
+                                type="button"
+                                onClick={() => setShowRedLightTooltip(!showRedLightTooltip)}
+                                onMouseEnter={() => setShowRedLightTooltip(true)}
+                                onMouseLeave={() => setShowRedLightTooltip(false)}
+                                className="text-text-muted hover:text-text-high text-[10px] bg-white/5 w-4 h-4 rounded-full flex items-center justify-center font-bold border border-white/10 cursor-pointer"
+                              >
+                                ?
+                              </button>
+                              {showRedLightTooltip && (
+                                <div className="absolute left-0 top-6 z-50 w-64 p-2.5 rounded-xl bg-surface-950/95 text-text-high border border-white/10 text-[10px] leading-relaxed shadow-xl backdrop-blur-md">
+                                  If you don't know what it is, look in the website FAQ.
+                                </div>
+                              )}
+                            </div>
+                            <p className="text-[10px] text-text-muted mt-1 leading-normal">Enable Red Light or unfiltered content for this chatbot.</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setForm(prev => ({ ...prev, isSFW: !prev.isSFW }))}
+                            className={`relative h-6 w-11 rounded-full transition-colors duration-200 cursor-pointer flex-shrink-0 ${
+                              !form.isSFW ? "bg-[#34C759]" : "bg-[#39393D]"
+                            }`}
+                          >
+                            <motion.span
+                              animate={{ x: !form.isSFW ? 20 : 0 }}
+                              transition={{ type: "spring", stiffness: 700, damping: 40 }}
+                              className="absolute top-[2px] left-[2px] h-5 w-5 rounded-full bg-white shadow-md"
+                            />
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => setForm(prev => ({ ...prev, isSFW: !prev.isSFW }))}
-                          className={`relative h-6 w-11 rounded-full transition-colors duration-200 cursor-pointer flex-shrink-0 ${
-                            !form.isSFW ? "bg-[#34C759]" : "bg-[#39393D]"
-                          }`}
-                        >
-                          <motion.span
-                            animate={{ x: !form.isSFW ? 20 : 0 }}
-                            transition={{ type: "spring", stiffness: 700, damping: 40 }}
-                            className="absolute top-[2px] left-[2px] h-5 w-5 rounded-full bg-white shadow-md"
-                          />
-                        </button>
-                      </div>
+                      )}
 
                       <div className="flex items-center justify-between p-4 rounded-2xl bg-surface-900/25 ring-1 ring-border-subtle/10 gap-4">
                         <div className="flex-1 min-w-0">
@@ -2948,9 +4080,11 @@ function CreatorsView({
                           />
                         </button>
                       </div>
+
                     </div>
                   </div>
                 )}
+
 
                 {/* STEP 3: Personality Chips & Profile */}
                 {step === 3 && (
@@ -2961,7 +4095,7 @@ function CreatorsView({
                     <div className="space-y-4">
                       <label className="block space-y-2" htmlFor="char-short-desc">
                         <div className="flex justify-between items-center">
-                          <span className="text-xs text-text-muted">Short Description / Catchphrase</span>
+                          <span className="text-xs text-text-muted">Short Description / Catchphrase *</span>
                           <span className="text-[10px] text-text-muted">{form.shortDescription.length}/100</span>
                         </div>
                         <textarea
@@ -2993,7 +4127,7 @@ function CreatorsView({
 
                       <div className="space-y-2">
                         <div className="flex justify-between items-center">
-                          <span className="text-xs text-text-muted block">Personality Tags (Click to toggle)</span>
+                          <span className="text-xs text-text-muted block">Personality Tags * (at least 1)</span>
                           <span className="text-[10px] text-text-muted">{selectedChips.length}/7</span>
                         </div>
 
@@ -3068,8 +4202,10 @@ function CreatorsView({
                 {/* STEP 4: Appearance Traits */}
                 {step === 4 && (
                   <div className="space-y-4">
-                    <h4 className="font-display text-lg text-text-high">Appearance Details</h4>
-                    <p className="text-xs text-text-muted">Define the specific looks of your character.</p>
+                    <div>
+                      <h4 className="font-display text-lg text-text-high">Appearance Details</h4>
+                      <p className="text-xs text-text-muted">Define the specific looks of your character. <span className="text-primary-400 font-semibold">Optional — you can skip this step.</span></p>
+                    </div>
 
                     {form.image ? (
                       <div className="space-y-6">
@@ -3232,7 +4368,7 @@ function CreatorsView({
                     <div className="space-y-4">
                       <label className="block space-y-2" htmlFor="char-greeting">
                         <div className="flex justify-between items-center">
-                          <span className="text-xs text-text-muted">Greeting / First Message</span>
+                          <span className="text-xs text-text-muted">Greeting / First Message *</span>
                           <span className="text-[10px] text-text-muted">{form.greeting.length}/500</span>
                         </div>
                         <textarea
@@ -3654,7 +4790,7 @@ function CreatorsView({
                               <option value="gay">Gay</option>
                               <option value="lesbian">Lesbian</option>
                               <option value="pansexual">Pansexual</option>
-                              <option value="futanari">Futanari</option>
+                              {currentUser?.redLightEnabled !== false && <option value="futanari">Futanari</option>}
                               <option value="non-binary">Non-binary</option>
                               <option value="other">Other</option>
                             </select>
@@ -3848,7 +4984,14 @@ function CreatorsView({
                       whileHover={hasHover ? { scale: 1.02 } : undefined}
                       whileTap={{ scale: 0.98 }}
                       type="button"
-                      onClick={() => setStep(prev => prev - 1)}
+                      onClick={() => {
+                        // When going back from step 6 in simple mode, go to step 3
+                        if (!showAdvanced && step === 6) {
+                          setStep(3);
+                        } else {
+                          setStep(prev => prev - 1);
+                        }
+                      }}
                       className="rounded-full border border-border-subtle/10 hover:bg-white/5 px-6 py-2.5 text-xs font-bold text-text-high transition-colors cursor-pointer"
                     >
                       Back
@@ -3857,7 +5000,80 @@ function CreatorsView({
                     <div />
                   )}
 
-                  {step < totalSteps ? (
+                  {/* Step 3: show Continue (→ step 6) + Advanced (→ step 4) */}
+                  {step === 3 ? (
+                    <div className="flex items-center gap-2">
+                      <motion.button
+                        whileHover={hasHover ? { scale: 1.02 } : undefined}
+                        whileTap={{ scale: 0.98 }}
+                        type="button"
+                        onClick={() => {
+                          // Validate required fields
+                          if (!form.shortDescription.trim()) {
+                            setFormError("Short description is required.");
+                            return;
+                          }
+                          if (form.shortDescription.trim().length > 100) {
+                            setFormError("Short description must be maximum 100 characters.");
+                            return;
+                          }
+                          if (form.description.trim().length > 1000) {
+                            setFormError("Long description must be maximum 1000 characters.");
+                            return;
+                          }
+                          const chips = form.personality ? form.personality.split(",").map(t => t.trim()).filter(Boolean) : [];
+                          if (chips.length === 0) {
+                            setFormError("Select at least 1 personality tag.");
+                            return;
+                          }
+                          if (chips.length > 7) {
+                            setFormError("Personality must be maximum 7 tags.");
+                            return;
+                          }
+                          setFormError("");
+                          setShowAdvanced(true);
+                          setStep(4);
+                        }}
+                        className="rounded-full border border-border-subtle/15 hover:bg-white/5 px-5 py-2.5 text-xs font-bold text-text-muted transition-colors cursor-pointer"
+                      >
+                        Advanced ›
+                      </motion.button>
+                      <motion.button
+                        whileHover={hasHover ? { scale: 1.02 } : undefined}
+                        whileTap={{ scale: 0.98 }}
+                        type="button"
+                        onClick={() => {
+                          if (!form.shortDescription.trim()) {
+                            setFormError("Short description is required.");
+                            return;
+                          }
+                          if (form.shortDescription.trim().length > 100) {
+                            setFormError("Short description must be maximum 100 characters.");
+                            return;
+                          }
+                          if (form.description.trim().length > 1000) {
+                            setFormError("Long description must be maximum 1000 characters.");
+                            return;
+                          }
+                          const chips = form.personality ? form.personality.split(",").map(t => t.trim()).filter(Boolean) : [];
+                          if (chips.length === 0) {
+                            setFormError("Select at least 1 personality tag.");
+                            return;
+                          }
+                          if (chips.length > 7) {
+                            setFormError("Personality must be maximum 7 tags.");
+                            return;
+                          }
+                          setFormError("");
+                          setShowAdvanced(false);
+                          setStep(6);
+                        }}
+                        className="rounded-full bg-primary-400 hover:bg-primary-300 px-6 py-2.5 text-xs font-bold uppercase tracking-wider text-black transition-colors shadow-lg shadow-primary-500/10 cursor-pointer"
+                      >
+                        Continue
+                      </motion.button>
+                    </div>
+                  ) : step < totalSteps && !(step === 6 && !showAdvanced) ? (
                     <motion.button
                       whileHover={hasHover ? { scale: 1.02 } : undefined}
                       whileTap={{ scale: 0.98 }}
@@ -3872,19 +5088,8 @@ function CreatorsView({
                             setFormError("Name must be maximum 32 characters.");
                             return;
                           }
-                        }
-                        if (step === 3) {
-                          if (form.shortDescription.trim().length > 100) {
-                            setFormError("Short description must be maximum 100 characters.");
-                            return;
-                          }
-                          if (form.description.trim().length > 1000) {
-                            setFormError("Long description must be maximum 1000 characters.");
-                            return;
-                          }
-                          const selectedChips = form.personality ? form.personality.split(",").map(t => t.trim()).filter(Boolean) : [];
-                          if (selectedChips.length > 7) {
-                            setFormError("Personality must be maximum 7 tags.");
+                          if (!form.sex) {
+                            setFormError("Sex / Gender is required.");
                             return;
                           }
                         }
@@ -3896,6 +5101,10 @@ function CreatorsView({
                           }
                         }
                         if (step === 6) {
+                          if (!form.greeting.trim()) {
+                            setFormError("Greeting message is required.");
+                            return;
+                          }
                           if (form.greeting.trim().length > 500) {
                             setFormError("Greeting message must be maximum 500 characters.");
                             return;
@@ -3910,17 +5119,70 @@ function CreatorsView({
                     </motion.button>
                   ) : (
                     <div className="flex flex-col items-end gap-2">
-                      <span className="text-[10px] uppercase tracking-wider text-text-muted font-bold">
-                        Publishing as {currentUser.displayName}
-                      </span>
-                      <motion.button
-                        whileHover={hasHover ? { scale: 1.02 } : undefined}
-                        whileTap={{ scale: 0.98 }}
-                        type="submit"
-                        className="rounded-full bg-primary-400 hover:bg-primary-300 px-6 py-2.5 text-xs font-bold uppercase tracking-wider text-black transition-colors shadow-lg shadow-primary-500/15 cursor-pointer"
-                      >
-                        Create Character
-                      </motion.button>
+                      <div className="relative">
+                        {/* Single Create button with popup */}
+                        <motion.button
+                          whileHover={hasHover ? { scale: 1.02 } : undefined}
+                          whileTap={{ scale: 0.98 }}
+                          type="button"
+                          onClick={() => {
+                            if (!form.greeting.trim()) { setFormError("Greeting message is required."); return; }
+                            setFormError("");
+                            setShowCreateMenu(prev => !prev);
+                          }}
+                          className="rounded-full bg-primary-400 hover:bg-primary-300 px-6 py-2.5 text-xs font-bold uppercase tracking-wider text-black transition-colors shadow-lg shadow-primary-500/15 cursor-pointer flex items-center gap-2"
+                        >
+                          Create
+                          <span className="text-[10px] opacity-70">{showCreateMenu ? '▲' : '▼'}</span>
+                        </motion.button>
+
+                        {showCreateMenu && (
+                          <div className="absolute bottom-full right-0 mb-2 w-48 rounded-2xl bg-surface-900/95 border border-border-subtle/20 shadow-2xl backdrop-blur-xl overflow-hidden z-50">
+                            <div className="px-3 py-2 text-[9px] uppercase tracking-widest text-text-muted font-bold border-b border-border-subtle/10">Visibility</div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowCreateMenu(false);
+                                setForm(prev => ({ ...prev, isPrivate: false }));
+                                setTimeout(() => {
+                                  const formEl = document.getElementById('creator-form') as HTMLFormElement;
+                                  if (formEl) formEl.requestSubmit();
+                                }, 0);
+                              }}
+                              className="w-full flex items-center gap-3 px-4 py-3 text-xs font-semibold text-text-high hover:bg-white/5 transition-colors cursor-pointer text-left"
+                            >
+                              <svg className="w-4 h-4 text-primary-400 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <circle cx="12" cy="12" r="10" strokeWidth="1.5"/>
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" d="M2 12h20M12 2a15.3 15.3 0 014 10 15.3 15.3 0 01-4 10 15.3 15.3 0 01-4-10 15.3 15.3 0 014-10z"/>
+                              </svg>
+                              <div>
+                                <div className="font-bold">Public</div>
+                                <div className="text-[10px] text-text-muted">Visible to everyone</div>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowCreateMenu(false);
+                                setForm(prev => ({ ...prev, isPrivate: true }));
+                                setTimeout(() => {
+                                  const formEl = document.getElementById('creator-form') as HTMLFormElement;
+                                  if (formEl) formEl.requestSubmit();
+                                }, 0);
+                              }}
+                              className="w-full flex items-center gap-3 px-4 py-3 text-xs font-semibold text-text-high hover:bg-white/5 transition-colors cursor-pointer text-left border-t border-border-subtle/10"
+                            >
+                              <svg className="w-4 h-4 text-text-muted flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/>
+                              </svg>
+                              <div>
+                                <div className="font-bold">Private</div>
+                                <div className="text-[10px] text-text-muted">Local device only</div>
+                              </div>
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -3929,214 +5191,239 @@ function CreatorsView({
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
-          <div className="glass-card rounded-[32px] p-6 border border-white/[0.08] bg-gradient-to-br from-white/[0.01] to-white/[0.002] shadow-glass flex flex-col h-full justify-between backdrop-blur-2xl">
-            <div>
-              <div className="mb-5 flex items-center justify-between gap-3">
-                <div>
-                  <h3 className="font-display text-2xl text-text-high">Your chatbot releases</h3>
-                  <p className="text-sm text-text-muted">
-                    {currentUser.role === "admin"
-                      ? "Admin mode: no ads in the list."
-                      : "Free creator view: ads appear between releases."}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 flex-shrink-0">
-                  {myCharacters.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsSelectMode(!isSelectMode);
-                        setSelectedIds([]);
-                      }}
-                      className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ring-1 ${isSelectMode
-                          ? "bg-white/15 text-text-high ring-white/20"
-                          : "bg-surface-900/60 text-text-muted hover:text-text-high ring-border-subtle/20"
-                        }`}
-                    >
-                      {isSelectMode ? "Cancel" : "Manage"}
-                    </button>
-                  )}
-                  <span className="rounded-full bg-white/10 px-3 py-1 text-xs font-semibold uppercase tracking-[0.18em] text-text-high">
-                    {currentUser.role}
-                  </span>
-                </div>
-              </div>
-
-              {isSelectMode && myCharacters.length > 0 && (
-                <div className="mb-4 flex items-center justify-between rounded-xl bg-surface-900/30 p-3 ring-1 ring-border-subtle/10 animate-fade-in">
-                  <button
-                    type="button"
-                    onClick={handleSelectAll}
-                    className="text-xs font-medium text-text-muted hover:text-text-high transition"
+        <div className="space-y-6 text-left">
+          {/* 1. Featured Creators */}
+          <div className="space-y-3">
+            <h3 className="font-display text-xl text-text-high font-bold px-1">Featured Creators</h3>
+            <div className="flex gap-4 overflow-x-auto no-scrollbar pb-3 pr-4">
+              {creators.slice(0, 10).map((creator) => {
+                const creatorChars = allCharacters.filter(c => c.creatorId === creator.id || c.creatorName === creator.displayName).slice(0, 4);
+                return (
+                  <div
+                    key={creator.id}
+                    className="flex-shrink-0 w-72 bg-[hsl(var(--surface-800))] border border-white/[0.04] rounded-2xl p-4 flex flex-col gap-3.5 hover:border-white/[0.08] transition duration-200"
                   >
-                    {selectedIds.length === myCharacters.length ? "Deselect All" : "Select All"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleBulkDelete}
-                    disabled={selectedIds.length === 0 || isDeleting}
-                    className={`flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold transition ${selectedIds.length > 0
-                        ? "bg-red-500/20 text-red-400 hover:bg-red-500/30 ring-1 ring-red-500/30"
-                        : "bg-white/5 text-text-muted cursor-not-allowed"
-                      }`}
-                  >
-                    {isDeleting ? "Deleting..." : `Delete Selected (${selectedIds.length})`}
-                  </button>
-                </div>
-              )}
-
-              <div className="space-y-3 max-h-[500px] overflow-y-auto pr-1">
-                {myCharacters.length === 0 ? (
-                  <div className="rounded-2xl border border-dashed border-border-subtle/30 bg-surface-900/35 p-5 text-sm text-text-muted">
-                    No chatbots yet. Use Character Maker to publish your first one.
-                  </div>
-                ) : (
-                  myCharacters.flatMap((character, index) => {
-                    const isSelected = selectedIds.includes(character.id);
-                    const row = (
-                      <div
-                        key={character.id}
-                        onClick={(e) => {
-                          if (isSelectMode) {
-                            toggleSelectCharacter(character.id, e);
-                          } else {
-                            onOpenCharacter(character.id);
-                          }
-                        }}
-                        className={`flex w-full items-center justify-between rounded-2xl bg-surface-900/45 px-4 py-4 text-left ring-1 transition cursor-pointer ${isSelected && isSelectMode
-                            ? "ring-primary-500 bg-primary-500/5"
-                            : "ring-border-subtle/20 hover:bg-surface-900/60"
-                          }`}
-                      >
-                        <div className="flex items-center gap-3 w-full min-w-0">
-                          {isSelectMode && (
-                            <div className={`flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full border transition ${isSelected
-                                ? "border-primary-500 bg-primary-500 text-black"
-                                : "border-text-muted bg-transparent"
-                              }`}>
-                              {isSelected && (
-                                <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5 stroke-black" fill="none" viewBox="0 0 24 24" strokeWidth="3.5">
-                                  <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-                                </svg>
-                              )}
-                            </div>
-                          )}
-                          <div className="flex-1 min-w-0">
-                            <div className="font-display text-lg text-text-high truncate">{character.name}</div>
-                            <div className="text-sm text-text-muted truncate">
-                              {(character.points || 0).toLocaleString("en-US")} total points
-                            </div>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-3 flex-shrink-0 ml-2">
-                          {!isSelectMode ? (
-                            <>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onEditCharacter(character.id);
-                                }}
-                                disabled={isDeleting}
-                                className="rounded-lg p-1.5 text-text-muted hover:text-amber-400 hover:bg-amber-500/10 transition flex items-center gap-1 text-xs font-semibold"
-                                title="Edit chatbot"
-                              >
-                                <span>✏️</span>
-                                <span className="hidden sm:inline">Edit</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => handleSingleDelete(character.id, character.name, e)}
-                                disabled={isDeleting}
-                                className="rounded-lg p-1.5 text-text-muted hover:text-red-400 hover:bg-red-500/10 transition"
-                                title="Delete chatbot"
-                              >
-                                <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
-                                  <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                                </svg>
-                              </button>
-                            </>
-                          ) : null}
-                        </div>
+                    {/* Creator Info */}
+                    <div className="flex items-center gap-3">
+                      <img
+                        src={creator.avatarUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(creator.displayName)}`}
+                        alt={creator.displayName}
+                        className="w-10 h-10 rounded-full object-cover border border-white/5"
+                      />
+                      <div className="min-w-0">
+                        <div className="font-semibold text-sm text-[hsl(var(--text-high))] truncate">{creator.displayName}</div>
+                        <div className="text-[11px] text-[#8e8e93] truncate">{(creator.followersCount || 0).toLocaleString()} Followers</div>
                       </div>
-                    );
-
-                    const hasNoAds = currentUser.role === "admin" || currentUser.subscriptionPlan === "PLUS" || currentUser.subscriptionPlan === "PRO";
-                    if (hasNoAds || index === myCharacters.length - 1) {
-                      return [row];
-                    }
-
-                    return [
-                      row,
-                      <div
-                        key={`${character.id}-ad`}
-                        className="rounded-2xl bg-[linear-gradient(135deg,rgba(255,255,255,0.1),rgba(255,255,255,0.02))] px-4 py-3 text-sm text-text-muted ring-1 ring-border-subtle/15"
-                      >
-                        AD · Upgrade from Free to remove ads between character releases.
-                      </div>,
-                    ];
-                  })
-                )}
-              </div>
+                    </div>
+                    {/* Character Previews */}
+                    <div className="flex items-center gap-2">
+                      {creatorChars.map((char) => (
+                        <img
+                          key={char.id}
+                          src={char.imageUrl || "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?q=80&w=120"}
+                          alt={char.name}
+                          onClick={() => onOpenCharacter(char.id)}
+                          className="w-14 h-18 rounded-lg object-cover bg-surface-900 border border-white/5 cursor-pointer hover:scale-105 transition duration-150"
+                        />
+                      ))}
+                      {creatorChars.length === 0 && (
+                        <div className="text-[11px] text-zinc-600 py-2">No characters published yet</div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
 
-          <div className="glass-card rounded-[32px] p-6 border border-white/[0.08] bg-gradient-to-br from-white/[0.01] to-white/[0.002] shadow-glass flex flex-col h-full justify-between backdrop-blur-2xl">
-            <div>
-              <div className="mb-6">
-                <h3 className="font-display text-2xl text-text-high">Character Maker</h3>
-                <p className="text-sm text-text-muted">
-                  Choose how you want to build your new chatbot.
-                </p>
+          {/* 2. Character Ranking & My Characters */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            {/* Character Ranking (2 columns span) */}
+            <div className="lg:col-span-2 space-y-3">
+              <div className="flex items-center justify-between px-1">
+                <h3 className="font-display text-xl text-text-high font-bold">Character Ranking</h3>
+                <button className="text-xs text-zinc-500 hover:text-white transition flex items-center gap-1">
+                  View All <span className="text-[10px]">›</span>
+                </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-3 mt-4">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCreatorViewMode("import");
-                    setImportUrl("");
-                    setForm(defaultCreatorForm);
-                  }}
-                  className="flex flex-col items-center justify-center p-3.5 rounded-2xl bg-surface-900/40 hover:bg-surface-900/70 border border-purple-500/20 hover:border-purple-500/40 transition-all duration-300 group cursor-pointer text-center space-y-2"
-                >
-                  <div className="w-8 h-8 rounded-xl bg-purple-500/10 flex items-center justify-center text-purple-400 group-hover:scale-105 transition-transform duration-300">
-                    <svg xmlns="http://www.w3.org/2000/svg" className="h-4.5 w-4.5 stroke-current fill-none" viewBox="0 0 24 24" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                      <polyline points="7 10 12 15 17 10" />
-                      <line x1="12" y1="15" x2="12" y2="3" />
-                    </svg>
-                  </div>
-                  <div>
-                    <h4 className="font-display text-xs font-bold text-text-high">Import Bot</h4>
-                    <p className="text-[9px] text-text-muted mt-0.5 leading-normal">
-                      Chai or C.AI URL
-                    </p>
-                  </div>
-                </button>
+              <div className="grid grid-cols-1 md:grid-cols-5 bg-[hsl(var(--surface-800))] border border-white/[0.04] rounded-3xl overflow-hidden min-h-[340px]">
+                {/* Rank #1 Character (Left 2 columns span) */}
+                {(() => {
+                  const ranked = [...allCharacters].sort((a, b) => (b.points || 0) - (a.points || 0));
+                  const first = ranked[0] || {
+                    id: "first",
+                    name: "Seks Okulu",
+                    imageUrl: "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?q=80&w=600",
+                    points: 2400000,
+                    shortDescription: "Nympho Üniversitesi'ne hoşgeldin!",
+                    description: "Welcome to Klie chatbot ranking"
+                  };
+                  return (
+                    <div 
+                      onClick={() => onOpenCharacter(first.id)}
+                      className="md:col-span-2 relative flex flex-col justify-end p-5 cursor-pointer group overflow-hidden min-h-[300px]"
+                    >
+                      <div 
+                        className="absolute inset-0 bg-cover bg-center transition-transform duration-700 ease-out group-hover:scale-105"
+                        style={{ backgroundImage: `url(${first.imageUrl || "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?q=80&w=600"})` }}
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-black via-black/30 to-transparent" />
+                      
+                      <div className="relative z-10 space-y-2">
+                        <div className="text-yellow-400 font-extrabold text-lg flex items-center gap-1.5">
+                          <svg className="w-5 h-5 fill-current" viewBox="0 0 24 24">
+                            <path d="M12 2l3 6 7.5-1-4.5 7 2.5 8H3.5l2.5-8-4.5-7 7.5 1z" />
+                          </svg>
+                          <span>#1</span>
+                        </div>
+                        <h4 className="font-display text-xl font-black text-white leading-tight truncate">{first.name}</h4>
+                        <div className="text-[11px] font-bold text-white/60">
+                          {new Intl.NumberFormat("en-US", { notation: "compact" }).format(first.points || 0)} messages
+                        </div>
+                        <p className="text-xs text-zinc-300 line-clamp-2 leading-relaxed">
+                          {first.shortDescription || first.description}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })()}
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCreatorViewMode("create");
-                    setStep(1);
-                    setForm(defaultCreatorForm);
-                  }}
-                  className="flex flex-col items-center justify-center p-3.5 rounded-2xl bg-surface-900/40 hover:bg-surface-900/70 border border-primary-500/20 hover:border-primary-500/40 transition-all duration-300 group cursor-pointer text-center space-y-2"
-                >
-                  <div className="w-8 h-8 rounded-xl bg-primary-500/10 flex items-center justify-center text-primary-400 group-hover:scale-105 transition-transform duration-300">
-                    <svg xmlns="http://www.w3.org/2000/svg" className="h-4.5 w-4.5 stroke-current fill-none" viewBox="0 0 24 24" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-                    </svg>
-                  </div>
-                  <div>
-                    <h4 className="font-display text-xs font-bold text-text-high">Create New</h4>
-                    <p className="text-[9px] text-text-muted mt-0.5 leading-normal">
-                      Step-by-step wizard
-                    </p>
-                  </div>
-                </button>
+                {/* Ranks 2-5 List (Right 3 columns span) */}
+                <div className="md:col-span-3 flex flex-col divide-y divide-white/[0.03] p-2 bg-[hsl(var(--surface-800))]/40 justify-center">
+                  {(() => {
+                    const ranked = [...allCharacters].sort((a, b) => (b.points || 0) - (a.points || 0)).slice(1, 5);
+                    return ranked.map((char, index) => {
+                      const rankNum = index + 2;
+                      return (
+                        <div
+                          key={char.id}
+                          onClick={() => onOpenCharacter(char.id)}
+                          className="flex items-center gap-4 p-3 hover:bg-white/[0.02] rounded-2xl cursor-pointer transition"
+                        >
+                          <div className="font-black text-amber-500/80 text-lg w-5 text-center">{rankNum}</div>
+                          <img
+                            src={char.imageUrl || "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?q=80&w=120"}
+                            alt={char.name}
+                            className="w-12 h-12 rounded-xl object-cover bg-surface-900 border border-white/5 flex-shrink-0"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <h5 className="font-bold text-sm text-[hsl(var(--text-high))] truncate">{char.name}</h5>
+                            <div className="flex items-center gap-1.5 text-[10px] text-zinc-400 mt-0.5">
+                              <span>{new Intl.NumberFormat("en-US", { notation: "compact" }).format(char.points || 0)} messages</span>
+                            </div>
+                            <p className="text-[11px] text-[#8e8e93] truncate mt-0.5">{char.shortDescription || "Welcome to Klie"}</p>
+                          </div>
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
+              </div>
+            </div>
+
+            {/* My Characters (1 column span) */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between px-1 relative">
+                <h3 className="font-display text-xl text-text-high font-bold">My Characters</h3>
+                
+                {/* Create/Import Dropdown Button */}
+                <div className="relative">
+                  <button
+                    onClick={() => setShowCreateMenu(!showCreateMenu)}
+                    className="bg-[hsl(var(--surface-700))] hover:opacity-85 text-[hsl(var(--text-high))] text-xs font-bold px-3 py-1.5 rounded-full transition flex items-center gap-1 cursor-pointer"
+                  >
+                    <span>Add</span>
+                    <span className="text-[9px] opacity-70">▼</span>
+                  </button>
+
+                  {showCreateMenu && (
+                    <div className="absolute right-0 mt-2 w-36 rounded-2xl bg-[hsl(var(--surface-800))] border border-white/[0.08] shadow-2xl overflow-hidden z-50">
+                      <button
+                        onClick={() => {
+                          setShowCreateMenu(false);
+                          setCreatorViewMode("create");
+                          setStep(1);
+                          setForm(defaultCreatorForm);
+                        }}
+                        className="w-full px-4 py-3 text-left text-xs font-bold text-[hsl(var(--text-high))] hover:bg-white/5 transition cursor-pointer"
+                      >
+                        Create New
+                      </button>
+                      <button
+                        onClick={() => {
+                          setShowCreateMenu(false);
+                          setCreatorViewMode("import");
+                          setImportUrl("");
+                          setForm(defaultCreatorForm);
+                        }}
+                        className="w-full px-4 py-3 text-left text-xs font-bold text-[hsl(var(--text-high))] hover:bg-white/5 transition border-t border-white/[0.04] cursor-pointer"
+                      >
+                        Import Bot
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* My Characters List */}
+              <div className="bg-[hsl(var(--surface-800))] border border-white/[0.04] rounded-3xl p-4 min-h-[340px] flex flex-col justify-between">
+                <div className="space-y-2 max-h-[280px] overflow-y-auto pr-1 no-scrollbar flex-1">
+                  {myCharacters.length === 0 ? (
+                    <div className="h-full flex flex-col items-center justify-center text-center p-4">
+                      <svg className="w-12 h-12 text-[#8e8e93]/30 mb-2" fill="none" stroke="currentColor" strokeWidth="1.5" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M9 17.25v1.007a3 3 0 01-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0115 18.257V17.25m6-12V15a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 15V5.25m18 0A2.25 2.25 0 0018.75 3H5.25A2.25 2.25 0 003 5.25m18 0V12a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 12V5.25" />
+                      </svg>
+                      <p className="text-xs text-[#8e8e93] leading-normal">
+                        No characters yet. Click Add to create your first chatbot!
+                      </p>
+                    </div>
+                  ) : (
+                    myCharacters.map((char) => (
+                      <div
+                        key={char.id}
+                        onClick={() => onOpenCharacter(char.id)}
+                        className="flex items-center justify-between p-2.5 bg-white/[0.02] hover:bg-white/[0.04] rounded-2xl border border-white/[0.02] cursor-pointer transition"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <img
+                            src={char.imageUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(char.name)}`}
+                            alt={char.name}
+                            className="w-10 h-10 rounded-xl object-cover bg-surface-900 border border-white/5 flex-shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <div className="font-bold text-xs text-[hsl(var(--text-high))] truncate">{char.name}</div>
+                            <div className="text-[10px] text-zinc-400 mt-0.5">{(char.points || 0).toLocaleString()} messages</div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 flex-shrink-0">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onEditCharacter(char.id);
+                            }}
+                            className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/5 transition cursor-pointer"
+                            title="Edit"
+                          >
+                            <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                              <path strokeLinecap="round" strokeLinejoin="round" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
+                            </svg>
+                          </button>
+                          <button
+                            onClick={(e) => handleSingleDelete(char.id, char.name, e)}
+                            className="p-1.5 rounded-lg text-zinc-400 hover:text-red-400 hover:bg-red-500/10 transition cursor-pointer"
+                            title="Delete"
+                          >
+                            <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                              <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                            </svg>
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -4154,8 +5441,8 @@ type SettingsPageProps = {
   setCurrentUser: (user: SessionUser | null) => void;
   isSafe: boolean;
   setIsSafe: (next: boolean) => void;
-  nsfwMode: boolean;
-  setNsfwMode: (next: boolean) => void;
+  redLightMode: boolean;
+  setRedLightMode: (next: boolean) => void;
   appLanguage: string;
   setAppLanguage: (lang: string) => void;
   notificationsEnabled: boolean;
@@ -4190,17 +5477,194 @@ type SettingsPageProps = {
   setSelectedContext: (context: string) => void;
   deviceType?: "phone" | "tablet" | "desktop";
   onBackToHome?: () => void;
+  setShowTermsModal?: (val: "terms" | "privacy" | null) => void;
+  allCharacters?: Character[];
+  conversations?: any[];
 };
 
-function AccountPage({ currentUser, setCurrentUser, deviceType }: SettingsPageProps) {
+interface Playlist {
+  id: string;
+  name: string;
+  characterIds: string[];
+  isDefault?: boolean;
+}
+
+function AccountPage({
+  currentUser,
+  setCurrentUser,
+  deviceType,
+  setShowTermsModal,
+  allCharacters = [],
+  conversations = [],
+  selectedQuant,
+  setSelectedQuant,
+  selectedContext,
+  setSelectedContext,
+  iCloudEnabled,
+  setICloudEnabled,
+  googleDriveEnabled,
+  setGoogleDriveEnabled,
+  dropboxEnabled,
+  setDropboxEnabled,
+  protonEnabled,
+  setProtonEnabled,
+  onExportBackup,
+  onImportBackup
+}: SettingsPageProps) {
   const [displayName, setDisplayName] = useState(currentUser.displayName);
   const [isEditingName, setIsEditingName] = useState(false);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "success" | "error">("idle");
   const [saveMessage, setSaveMessage] = useState("");
+  const [deleteStatus, setDeleteStatus] = useState<"idle" | "deleting" | "success" | "error">("idle");
+  const [deleteMessage, setDeleteMessage] = useState("");
+  const navigate = useNavigate();
+  const [isDataModalOpen, setIsDataModalOpen] = useState(false);
+
+  const [modelStatus, setModelStatus] = useState<{
+    installed: boolean;
+    path: string;
+    size_bytes: number;
+    repo: string;
+    filename: string;
+    is_mlx: boolean;
+    device_os: string;
+    device_ram_gb: number;
+    device_strength: string;
+  } | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
+  const [downloadError, setDownloadError] = useState("");
+
+  const [aiEngine, setAiEngine] = useState<"local" | "cloud">((typeof window !== "undefined" && window.localStorage.getItem("klie.aiEngine")) as any || "local");
+
+  useEffect(() => {
+    const syncEngine = () => {
+      const storedEngine = window.localStorage.getItem("klie.aiEngine") as "local" | "cloud" | null;
+      if (storedEngine && storedEngine !== aiEngine) {
+        setAiEngine(storedEngine);
+      }
+    };
+    window.addEventListener("storage", syncEngine);
+    return () => window.removeEventListener("storage", syncEngine);
+  }, [aiEngine]);
+
+  type CloudProviderEntry = { id: string; provider: string; key: string; active: boolean; label: string };
+  const loadCloudProviders = (): CloudProviderEntry[] => {
+    try {
+      const raw = userStorage.getItem("klie.cloudProviders");
+      if (raw) return JSON.parse(raw);
+    } catch {}
+    const legacyProvider = userStorage.getItem("klie.cloudAIProvider");
+    const legacyKey = userStorage.getItem("klie.cloudAIKey");
+    if (legacyKey) {
+      return [{ id: "1", provider: legacyProvider || "openai", key: legacyKey, active: true, label: legacyProvider || "openai" }];
+    }
+    return [];
+  };
+  const [cloudProviders, setCloudProviders] = useState<CloudProviderEntry[]>(loadCloudProviders);
+  const [addingProvider, setAddingProvider] = useState(false);
+  const [newProviderType, setNewProviderType] = useState("openai");
+  const [newProviderKey, setNewProviderKey] = useState("");
+  const [newProviderLabel, setNewProviderLabel] = useState("");
+
+  const saveCloudProviders = (list: CloudProviderEntry[]) => {
+    setCloudProviders(list);
+    userStorage.setItem("klie.cloudProviders", JSON.stringify(list));
+    const active = list.find(p => p.active);
+    if (active) {
+      userStorage.setItem("klie.cloudAIProvider", active.provider);
+      userStorage.setItem("klie.cloudAIKey", active.key.trim());
+    } else {
+      userStorage.removeItem("klie.cloudAIProvider");
+      userStorage.removeItem("klie.cloudAIKey");
+    }
+  };
+
+  const cloudApiKey = cloudProviders.find(p => p.active)?.key || "";
+  const cloudProvider = cloudProviders.find(p => p.active)?.provider || "openai";
+
+  useEffect(() => {
+    if (modelStatus && modelStatus.device_ram_gb < 6.0 && aiEngine !== "cloud") {
+      setAiEngine("cloud");
+      localStorage.setItem("klie.aiEngine", "cloud");
+    }
+  }, [modelStatus, aiEngine]);
+
+  useEffect(() => {
+    invoke<any>("get_model_status")
+      .then(setModelStatus)
+      .catch(console.error);
+  }, []);
+
+  useEffect(() => {
+    const unlisten1 = listen<number>("model_download_progress", (e) => {
+      setDownloadProgress(e.payload);
+    });
+    const unlisten2 = listen("model_download_complete", () => {
+      setDownloadProgress(null);
+      invoke<any>("get_model_status").then(setModelStatus);
+    });
+    return () => {
+      unlisten1.then(fn => fn());
+      unlisten2.then(fn => fn());
+    };
+  }, []);
+
+  const handleInstallModel = async () => {
+    setDownloadError("");
+    setDownloadProgress(0);
+    try {
+      await invoke("download_ai_model");
+    } catch (err) {
+      setDownloadProgress(null);
+      setDownloadError(String(err));
+    }
+  };
+
+  const handleDeleteModel = async () => {
+    try {
+      const confirmed = await ask(`Are you sure you want to delete the local AI model (${modelStatus?.filename})? You will need to download it again to use offline chat.`, {
+        title: "Klie - Delete AI Model",
+        kind: "warning",
+      });
+      if (!confirmed) return;
+
+      console.log("Deleting AI model...");
+      await invoke("delete_ai_model");
+      const status = await invoke<any>("get_model_status");
+      setModelStatus(status);
+      console.log("Model deleted successfully.");
+    } catch (err) {
+      console.error("Delete model error:", err);
+      alert(`Failed to delete model: ${String(err)}`);
+    }
+  };
+
+  const formatBytes = (bytes: number) => {
+    if (bytes === 0) return "0 B";
+    const gb = bytes / 1_073_741_824;
+    if (gb >= 1) return `${gb.toFixed(2)} GB`;
+    const mb = bytes / 1_048_576;
+    return `${mb.toFixed(1)} MB`;
+  };
+
+  const [copied, setCopied] = useState(false);
+  const handleCopyUid = () => {
+    navigator.clipboard.writeText(currentUser.id);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  // R2C-9: transient copy confirmation instead of alert().
+  const [promoCopied, setPromoCopied] = useState(false);
+  const handleCopyPromo = () => {
+    navigator.clipboard.writeText(currentUser.promoCode || "KLIE-MEMBER");
+    setPromoCopied(true);
+    setTimeout(() => setPromoCopied(false), 2000);
+  };
 
   // User Persona State
   const [persona, setPersona] = useState(() => {
-    const saved = localStorage.getItem("klie.userPersona");
+    const saved = userStorage.getItem("klie.userPersona");
     if (saved) {
       try {
         return JSON.parse(saved);
@@ -4225,7 +5689,7 @@ function AccountPage({ currentUser, setCurrentUser, deviceType }: SettingsPagePr
   const handleSavePersona = () => {
     setPersonaSaveStatus("saving");
     try {
-      localStorage.setItem("klie.userPersona", JSON.stringify(persona));
+      userStorage.setItem("klie.userPersona", JSON.stringify(persona));
       setPersonaSaveStatus("success");
       setPersonaSaveMessage("Persona saved successfully!");
     } catch (e) {
@@ -4294,257 +5758,1370 @@ function AccountPage({ currentUser, setCurrentUser, deviceType }: SettingsPagePr
     reader.readAsDataURL(file);
   };
 
+  const handleDeleteAccount = async () => {
+    if (!currentUser.sessionToken) return;
+    setDeleteStatus("deleting");
+    try {
+      const res = await fetch(`${API_URL}/api/desktop/auth/delete`, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${currentUser.sessionToken}`,
+          "Content-Type": "application/json",
+        },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to delete account.");
+      setDeleteStatus("success");
+      setDeleteMessage("Account successfully deleted.");
+      setTimeout(() => {
+        setCurrentUser(null);
+        // R2C-6: account deletion wipes everything identity-bearing.
+        wipeUserStorage();
+        setStorageUserId(null);
+        navigate("/login");
+      }, 1500);
+    } catch (err: any) {
+      console.error(err);
+      setDeleteStatus("error");
+      setDeleteMessage(err.message || "Failed to delete account.");
+      setTimeout(() => {
+        setDeleteStatus("idle");
+        setDeleteMessage("");
+      }, 3000);
+    }
+  };
+
   const planLabel = (currentUser.subscriptionPlan || "free").toUpperCase();
   const planStatus = (currentUser.subscriptionStatus || "none").toLowerCase();
 
+  const [activeTab, setActiveTab] = useState<"creations" | "collect">("creations");
+  const [activeModal, setActiveModal] = useState<"edit" | "persona" | "wallet" | "model" | "emochi" | null>(null);
+  const [selectedPlaylist, setSelectedPlaylist] = useState<string | null>(null);
+  const [playlistModal, setPlaylistModal] = useState<{ type: "create" | "rename"; id?: string; name: string } | null>(null);
+  const [ticketTilt, setTicketTilt] = useState({ x: 0, y: 0 });
+
+  const [playlists, setPlaylists] = useState<Playlist[]>(() => {
+    try {
+      const rawPlaylists = localStorage.getItem("klie_playlists");
+      if (rawPlaylists) {
+        return JSON.parse(rawPlaylists);
+      }
+      const rawListed = localStorage.getItem("klie_listed_characters");
+      const defaultIds = rawListed ? JSON.parse(rawListed) : [];
+      const defaultPlaylist: Playlist = {
+        id: "listed",
+        name: "Character Listed",
+        characterIds: defaultIds,
+        isDefault: true
+      };
+      const initial = [defaultPlaylist];
+      localStorage.setItem("klie_playlists", JSON.stringify(initial));
+      return initial;
+    } catch {
+      return [{ id: "listed", name: "Character Listed", characterIds: [], isDefault: true }];
+    }
+  });
+
+  useEffect(() => {
+    const handleStorageChange = () => {
+      try {
+        const rawPlaylists = localStorage.getItem("klie_playlists");
+        if (rawPlaylists) {
+          setPlaylists(JSON.parse(rawPlaylists));
+        }
+      } catch {}
+    };
+    window.addEventListener("storage", handleStorageChange);
+    return () => window.removeEventListener("storage", handleStorageChange);
+  }, []);
+
+  const myCharacters = allCharacters.filter(c => c.creatorId === currentUser.id || c.isPrivate === true || c.id.startsWith("private-"));
+  const chatsCount = conversations.length;
+
+  const handleCreatePlaylist = () => {
+    setPlaylistModal({ type: "create", name: "" });
+  };
+
+  const handleDeletePlaylist = (id: string) => {
+    const pl = playlists.find(p => p.id === id);
+    if (!pl || pl.isDefault) return;
+    if (!confirm(`Are you sure you want to delete "${pl.name}"?`)) return;
+    const updated = playlists.filter(p => p.id !== id);
+    setPlaylists(updated);
+    localStorage.setItem("klie_playlists", JSON.stringify(updated));
+    window.dispatchEvent(new Event("storage"));
+    if (selectedPlaylist === id) setSelectedPlaylist(null);
+  };
+
+  const handleRenamePlaylist = (id: string) => {
+    const pl = playlists.find(p => p.id === id);
+    if (!pl) return;
+    setPlaylistModal({ type: "rename", id, name: pl.name });
+  };
+
+  const handleSavePlaylistModal = () => {
+    if (!playlistModal || !playlistModal.name.trim()) return;
+    const name = playlistModal.name.trim();
+    let updated = [...playlists];
+    if (playlistModal.type === "create") {
+      const newPl: Playlist = {
+        id: Date.now().toString(),
+        name,
+        characterIds: []
+      };
+      updated.push(newPl);
+    } else if (playlistModal.type === "rename" && playlistModal.id) {
+      updated = playlists.map(p => p.id === playlistModal.id ? { ...p, name } : p);
+    }
+    setPlaylists(updated);
+    localStorage.setItem("klie_playlists", JSON.stringify(updated));
+    window.dispatchEvent(new Event("storage"));
+    setPlaylistModal(null);
+  };
+
+  const handleMoveCharacter = (charId: string, fromPlaylistId: string, toPlaylistId: string) => {
+    const updated = playlists.map(pl => {
+      if (pl.id === fromPlaylistId) {
+        return { ...pl, characterIds: pl.characterIds.filter((id: string) => id !== charId) };
+      }
+      if (pl.id === toPlaylistId) {
+        if (!pl.characterIds.includes(charId)) {
+          return { ...pl, characterIds: [...pl.characterIds, charId] };
+        }
+      }
+      return pl;
+    });
+    setPlaylists(updated);
+    localStorage.setItem("klie_playlists", JSON.stringify(updated));
+    window.dispatchEvent(new Event("storage"));
+  };
+
+  const handlePurchaseMarketplaceItem = async (itemId: string, cost: number) => {
+    if (!currentUser) return;
+    if ((currentUser.points || 0) < cost) {
+      alert("Not enough points!");
+      return;
+    }
+    
+    const nextPoints = (currentUser.points || 0) - cost;
+    const nextCapabilities = [...(currentUser.capabilities || []), itemId];
+    
+    const updated = {
+      ...currentUser,
+      points: nextPoints,
+      totalPoints: nextPoints,
+      capabilities: nextCapabilities
+    };
+    setCurrentUser(updated);
+    localStorage.setItem("klie_session_user", JSON.stringify(updated));
+
+    if (navigator.onLine) {
+      try {
+        await fetch(`${API_URL}/api/desktop/auth/points`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${currentUser.sessionToken}`,
+          },
+          body: JSON.stringify({ amount: -cost }),
+        });
+        alert(`Successfully purchased and unlocked item!`);
+      } catch (err) {
+        console.error("Failed to decrement points on server:", err);
+      }
+    } else {
+      alert(`Purchased! (Offline mode)`);
+    }
+  };
+
   return (
-    <div className="space-y-6 text-text-high">
-      <div>
-        <h2 className="text-2xl font-display font-black tracking-tight">Account</h2>
-        <p className="mt-1 text-xs text-text-muted font-bold uppercase tracking-wider">Your profile information and subscription plan.</p>
+    <div className="space-y-8 text-text-high pb-8 relative">
+      <button
+        onClick={() => alert("App Version: 1.1.1")}
+        className="absolute top-0 right-0 w-8 h-8 rounded-full border border-white/10 hover:border-white/20 bg-white/5 hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white transition cursor-pointer z-10"
+        title="App Information"
+      >
+        <span className="font-serif text-sm font-black italic">i</span>
+      </button>
+      {/* Profile Header Block */}
+      <div className="flex flex-col sm:flex-row items-center sm:items-start gap-8">
+        {/* Avatar */}
+        <div className={`relative w-28 h-28 rounded-full overflow-hidden group bg-zinc-900 shadow-xl flex-shrink-0 cursor-pointer border-4 ${currentUser.capabilities?.includes("badge_gold") ? "border-[#FFE202] shadow-[#FFE202]/10" : "border-white/10"}`}>
+          <img
+            src={currentUser.avatarUrl || "https://ui-avatars.com/api/?name=User&background=111111&color=ffffff"}
+            alt={currentUser.displayName}
+            className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+          />
+          <label className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex flex-col items-center justify-center text-white text-[10px] font-bold transition-opacity duration-200 cursor-pointer">
+            <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5 mb-1 text-white/80" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812-1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" />
+              <circle cx="12" cy="13" r="3" />
+            </svg>
+            CHANGE IMAGE
+            <input type="file" accept="image/*" className="hidden" onChange={handleImageUpload} />
+          </label>
+        </div>
+
+        {/* User Info */}
+        <div className="flex-1 text-center sm:text-left space-y-3.5 min-w-0">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3 justify-center sm:justify-start">
+            <h2 className="text-3xl font-display font-black tracking-tight text-[hsl(var(--text-high))] flex items-center gap-2 justify-center sm:justify-start">
+              {currentUser.displayName}
+              {currentUser.capabilities?.includes("badge_neon") && (
+                <span className="px-2 py-0.5 rounded bg-purple-500/20 text-purple-400 text-[9px] font-black uppercase tracking-widest border border-purple-500/30 animate-pulse shadow-md shadow-purple-500/10">
+                  VIP
+                </span>
+              )}
+            </h2>
+            <button
+              onClick={() => setActiveModal("edit")}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1 rounded-lg bg-white/5 border border-white/10 text-xs font-bold text-zinc-400 hover:text-white hover:bg-white/10 transition cursor-pointer self-center sm:self-auto"
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor">
+                <path d="M13.586 3.586a2 2 0 112.828 2.828l-.793.793-2.828-2.828.793-.793zM11.379 5.793L3 14.172V17h2.828l8.38-8.379-2.83-2.828z" />
+              </svg>
+              Edit Profile
+            </button>
+          </div>
+
+          {/* UID */}
+          <div className="flex items-center justify-center sm:justify-start gap-2 text-xs font-bold text-zinc-500">
+            <span>UID: <span className="font-mono text-zinc-400 select-all" title="Full ID copied on click">…{currentUser.id.slice(-4)}</span></span>
+            <button
+              onClick={handleCopyUid}
+              className="hover:text-white transition cursor-pointer"
+              title="Copy UID"
+            >
+              {copied ? (
+                <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5 text-emerald-400" viewBox="0 0 20 20" fill="currentColor">
+                  <path fillRule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clipRule="evenodd" />
+                </svg>
+              ) : (
+                <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 002 2h2a2 2 0 002-2m0 0h2a2 2 0 012 2v3m2 4H10m0 0l3-3m-3 3l3 3" />
+                </svg>
+              )}
+            </button>
+          </div>
+
+          {/* Stats */}
+          <div className="flex items-center justify-center sm:justify-start gap-6 text-sm font-bold">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[hsl(var(--text-high))]">{chatsCount}</span>
+              <span className="text-zinc-500 font-semibold text-xs uppercase tracking-wider">Chats</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-[hsl(var(--text-high))]">0</span>
+              <span className="text-zinc-500 font-semibold text-xs uppercase tracking-wider">Followers</span>
+            </div>
+          </div>
+
+          {/* Badges Row */}
+          <div className="grid grid-cols-2 gap-2.5 pt-2 w-full sm:flex sm:flex-wrap sm:items-center sm:justify-start sm:w-auto">
+            {/* Emochi+ */}
+            <button
+              onClick={() => setActiveModal("emochi")}
+              className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11px] font-extrabold uppercase tracking-wider transition cursor-pointer col-span-1 ${
+                planLabel !== "FREE"
+                  ? "bg-[#FFE202]/10 border-[#FFE202]/30 text-[#FFE202]"
+                  : "bg-white/5 border-white/10 text-zinc-400 hover:text-white"
+              }`}
+            >
+              <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
+                <path d="M5 16L3 5L8.5 10L12 4L15.5 10L21 5L19 16H5ZM19 19C19 19.5523 18.5523 20 18 20H6C5.44772 20 5 19.5523 5 19V18H19V19Z" />
+              </svg>
+              {planLabel === "PRO" ? "Pro" : planLabel === "PLUS" ? "Plus" : "Free"}
+            </button>
+
+            {/* Fidelity */}
+            <button
+              onClick={() => setActiveModal("wallet")}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 text-zinc-400 hover:text-white text-[11px] font-extrabold uppercase tracking-wider transition cursor-pointer col-span-1"
+            >
+              <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
+                <path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z" />
+              </svg>
+              Fidelity
+            </button>
+
+            {/* Model */}
+            <button
+              onClick={() => setActiveModal("model")}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 text-zinc-400 hover:text-white text-[11px] font-extrabold uppercase tracking-wider transition cursor-pointer col-span-1"
+            >
+              <svg className="w-3.5 h-3.5 fill-none stroke-current" strokeWidth="2" viewBox="0 0 24 24">
+                <rect x="3" y="11" width="18" height="10" rx="2" />
+                <path d="M12 2v3M8 5h8M9 11v-3h6v3" />
+                <circle cx="8" cy="16" r="1" fill="currentColor" />
+                <circle cx="16" cy="16" r="1" fill="currentColor" />
+              </svg>
+              Model
+            </button>
+
+            {/* Persona */}
+            <button
+              onClick={() => setActiveModal("persona")}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 text-zinc-400 hover:text-white text-[11px] font-extrabold uppercase tracking-wider transition cursor-pointer col-span-1"
+            >
+              <svg className="w-3.5 h-3.5 fill-none stroke-current" strokeWidth="2" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="10" />
+                <path d="M8 14s1.5 2 4 2 4-2 4-2" />
+                <line x1="9" y1="9" x2="9.01" y2="9" />
+                <line x1="15" y1="9" x2="15.01" y2="9" />
+              </svg>
+              Persona
+            </button>
+
+            {/* Data */}
+            <button
+              onClick={() => setIsDataModalOpen(true)}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 text-zinc-400 hover:text-white text-[11px] font-extrabold uppercase tracking-wider transition cursor-pointer col-span-2 sm:col-span-1"
+            >
+              <svg className="w-3.5 h-3.5 fill-none stroke-current" strokeWidth="2" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4" />
+              </svg>
+              Data
+            </button>
+          </div>
+        </div>
       </div>
 
-      <div className={settingsCardClass}>
-        <div className="flex items-start gap-6">
-          <div className="relative flex-shrink-0">
-            <img
-              src={currentUser.avatarUrl}
-              alt={currentUser.displayName}
-              className="h-24 w-24 rounded-full object-cover ring-2 ring-border-subtle/30"
-            />
-            <motion.label
-              whileHover={hasHover ? { scale: 1.1 } : undefined}
-              whileTap={{ scale: 0.9 }}
-              className="absolute -bottom-1 -right-1 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-primary-400 text-black text-xs font-bold shadow-lg"
+      {/* Tabs list */}
+      <div className="border-b border-white/5 flex gap-8">
+        {[
+          { id: "creations", label: "Creations" },
+          { id: "collect", label: "Character List" }
+        ].map(tab => (
+          <button
+            key={tab.id}
+            onClick={() => {
+              setActiveTab(tab.id as any);
+              setSelectedPlaylist(null);
+            }}
+            className={`py-3.5 text-xs font-bold uppercase tracking-wider border-b-2 transition cursor-pointer ${
+              activeTab === tab.id
+                ? "border-[hsl(var(--text-high))] text-[hsl(var(--text-high))]"
+                : "border-transparent text-[hsl(var(--text-muted))] hover:text-[hsl(var(--text-high))]"
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Tabs Content */}
+      <div className="pt-4">
+        {activeTab === "creations" && (
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+            {/* Create Card */}
+            <div
+              onClick={() => navigate("/creators")}
+              className="border-2 border-dashed border-white/10 hover:border-white/25 rounded-2xl p-4 flex flex-col items-center justify-center text-center transition cursor-pointer aspect-[3/4] group bg-white/[0.01] hover:bg-white/[0.02]"
             >
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" />
-                <circle cx="12" cy="13" r="3" />
-              </svg>
-              <input type="file" accept="image/*" className="hidden" onChange={handleImageUpload} />
-            </motion.label>
-          </div>
-          <div className="flex-1 space-y-2 min-w-0">
-            <div className="flex items-center gap-2 min-w-0">
-              {isEditingName ? (
-                <input
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  className="rounded-xl bg-surface-900/50 border border-border-subtle/10 px-3 py-1.5 text-base font-semibold text-text-high outline-none focus:border-primary-400 focus:ring-1 focus:ring-primary-400/20 w-full"
+              <div className="w-10 h-10 rounded-full border border-white/10 flex items-center justify-center text-zinc-400 group-hover:text-white group-hover:scale-105 transition-all mb-3 text-lg font-bold">
+                +
+              </div>
+              <span className="text-xs font-extrabold text-[hsl(var(--text-high))] tracking-wide uppercase">Create</span>
+              <span className="text-[10px] text-zinc-500 mt-1 font-bold">Create a new Character</span>
+            </div>
+
+            {/* Created Characters */}
+            {myCharacters.map((char) => (
+              <div
+                key={char.id}
+                onClick={() => navigate("/chat/" + char.id)}
+                className="border border-white/5 rounded-2xl overflow-hidden bg-zinc-900/50 hover:bg-zinc-900 transition cursor-pointer aspect-[3/4] flex flex-col relative group"
+              >
+                <img
+                  src={char.imageUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(char.name)}`}
+                  alt={char.name}
+                  className="w-full flex-1 object-cover"
                 />
+                <div className="p-3 bg-zinc-950/90 backdrop-blur-sm border-t border-white/5">
+                  <h3 className="text-xs font-bold text-white truncate leading-tight">{char.name}</h3>
+                  <p className="text-[9px] text-zinc-500 mt-1 font-semibold uppercase tracking-wider">Character</p>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {activeTab === "collect" && (() => {
+          const activePlaylistObj = playlists.find(p => p.id === selectedPlaylist);
+          const activePlaylistCharacters = activePlaylistObj ? allCharacters.filter(c => activePlaylistObj.characterIds.includes(c.id)) : [];
+          return (
+            <div>
+              {!selectedPlaylist ? (
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+                  {/* Create Playlist Card */}
+                  <div
+                    onClick={handleCreatePlaylist}
+                    className="border-2 border-dashed border-white/10 hover:border-white/25 rounded-2xl p-4 flex flex-col items-center justify-center text-center transition cursor-pointer aspect-[3/4] group bg-white/[0.01] hover:bg-white/[0.02]"
+                  >
+                    <div className="w-10 h-10 rounded-full border border-white/10 flex items-center justify-center text-zinc-400 group-hover:text-white group-hover:scale-105 transition-all mb-3 text-lg font-bold">
+                      +
+                    </div>
+                    <span className="text-xs font-extrabold text-white tracking-wide uppercase">New List</span>
+                    <span className="text-[10px] text-zinc-500 mt-1 font-bold">Create custom playlist</span>
+                  </div>
+
+                  {/* Playlists list */}
+                  {playlists.map((playlist) => {
+                    const firstCharId = playlist.characterIds[0];
+                    const firstChar = firstCharId ? allCharacters.find(c => c.id === firstCharId) : null;
+                    return (
+                      <div
+                        key={playlist.id}
+                        onClick={() => setSelectedPlaylist(playlist.id)}
+                        className="border border-white/10 rounded-2xl overflow-hidden bg-zinc-900/40 hover:bg-zinc-900/60 hover:border-white/20 transition cursor-pointer aspect-[3/4] flex flex-col relative group p-4 justify-between"
+                      >
+                        <div className="w-full aspect-square bg-zinc-950/60 rounded-xl overflow-hidden border border-white/5 relative flex items-center justify-center">
+                          {firstChar?.imageUrl ? (
+                            <img
+                              src={firstChar.imageUrl}
+                              alt=""
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center text-zinc-600">
+                              <svg className="w-10 h-10 stroke-current" fill="none" viewBox="0 0 24 24" strokeWidth="1.5">
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 12.75V12A9 9 0 0 1 12 3v0a9 9 0 0 1 9 9v.75m-18 0A2.25 2.25 0 0 0 5.25 15h13.5A2.25 2.25 0 0 0 21 12.75m-18 0J" />
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M12 18.75a6 6 0 0 0 6-6H6a6 6 0 0 0 6 6Z" />
+                              </svg>
+                            </div>
+                          )}
+
+                          {!playlist.isDefault && (
+                            <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity flex gap-1.5 z-10">
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleRenamePlaylist(playlist.id);
+                                }}
+                                className="w-6 h-6 rounded bg-black/70 hover:bg-black text-white text-[10px] font-bold flex items-center justify-center transition border border-white/10"
+                                title="Rename"
+                              >
+                                ✎
+                              </button>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDeletePlaylist(playlist.id);
+                                }}
+                                className="w-6 h-6 rounded bg-black/70 hover:bg-black text-red-400 hover:text-red-500 text-[10px] font-bold flex items-center justify-center transition border border-white/10"
+                                title="Delete"
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        <div>
+                          <h3 className="text-xs font-extrabold text-white truncate uppercase tracking-wide">{playlist.name}</h3>
+                          <p className="text-[9px] text-zinc-500 mt-1 font-semibold uppercase tracking-wider">{playlist.characterIds.length} Characters</p>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               ) : (
-                <div className="font-display text-2xl font-black truncate">{currentUser.displayName}</div>
-              )}
-              {!isEditingName && (
-                <motion.button
-                  whileHover={hasHover ? { scale: 1.05 } : undefined}
-                  whileTap={{ scale: 0.95 }}
-                  onClick={() => setIsEditingName(true)}
-                  className="flex-shrink-0 rounded-lg bg-white/5 border border-border-subtle/10 px-2.5 py-1 text-xs font-bold text-text-muted hover:text-text-high hover:bg-white/10 transition-colors cursor-pointer"
-                >
-                  Edit
-                </motion.button>
+                <div className="space-y-6">
+                  <div className="flex items-center justify-between border-b border-white/5 pb-3">
+                    <div className="flex items-center gap-3">
+                      <button
+                        onClick={() => setSelectedPlaylist(null)}
+                        className="px-3 py-1 rounded-lg bg-white/5 border border-white/10 text-xs font-bold text-zinc-400 hover:text-white hover:bg-white/10 transition cursor-pointer"
+                      >
+                        ← Playlists
+                      </button>
+                      <h3 className="text-sm font-extrabold uppercase tracking-wider text-zinc-400">{activePlaylistObj?.name}</h3>
+                      <span className="text-xs font-bold text-zinc-500">({activePlaylistCharacters.length} Characters)</span>
+                    </div>
+
+                    {activePlaylistObj && !activePlaylistObj.isDefault && (
+                      <div className="flex gap-2">
+                        <button
+                          onClick={() => handleRenamePlaylist(activePlaylistObj.id)}
+                          className="px-3 py-1 rounded-lg bg-white/5 border border-white/10 text-xs font-bold text-zinc-400 hover:text-white hover:bg-white/10 transition cursor-pointer"
+                        >
+                          Rename List
+                        </button>
+                        <button
+                          onClick={() => handleDeletePlaylist(activePlaylistObj.id)}
+                          className="px-3 py-1 rounded-lg bg-red-950/20 border border-red-500/20 text-xs font-bold text-red-400 hover:text-red-300 hover:bg-red-950/40 transition cursor-pointer"
+                        >
+                          Delete List
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {activePlaylistCharacters.length === 0 ? (
+                    <div className="flex flex-col items-center justify-center py-20 text-center text-zinc-500">
+                      <span className="text-sm font-semibold">No characters in this playlist yet</span>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+                      {activePlaylistCharacters.map((char) => (
+                        <div
+                          key={char.id}
+                          className="border border-white/5 rounded-2xl overflow-hidden bg-zinc-900/50 hover:bg-zinc-900 transition aspect-[3/4] flex flex-col relative group"
+                        >
+                          {/* Move to another playlist menu */}
+                          <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity bg-black/75 backdrop-blur-sm rounded-lg p-1 flex gap-1 z-10 border border-white/10">
+                            <select
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => {
+                                e.stopPropagation();
+                                if (e.target.value && activePlaylistObj) {
+                                  handleMoveCharacter(char.id, activePlaylistObj.id, e.target.value);
+                                  alert(`Moved ${char.name} to ${playlists.find(p => p.id === e.target.value)?.name}`);
+                                  e.target.value = "";
+                                }
+                              }}
+                              className="bg-transparent text-white text-[9px] font-bold border-none outline-none cursor-pointer max-w-[80px]"
+                            >
+                              <option value="" className="bg-zinc-950">Move to...</option>
+                              {playlists.filter(p => p.id !== activePlaylistObj?.id).map(p => (
+                                <option key={p.id} value={p.id} className="bg-zinc-950">{p.name}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div onClick={() => navigate("/chat/" + char.id)} className="w-full flex-1 overflow-hidden relative cursor-pointer">
+                            <img
+                              src={char.imageUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(char.name)}`}
+                              alt={char.name}
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                          <div onClick={() => navigate("/chat/" + char.id)} className="p-3 bg-zinc-950/90 backdrop-blur-sm border-t border-white/5 cursor-pointer">
+                            <h3 className="text-xs font-bold text-[hsl(var(--text-high))] truncate leading-tight">{char.name}</h3>
+                            <p className="text-[9px] text-zinc-500 mt-1 font-semibold uppercase tracking-wider">Character</p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
-            <div className="text-xs font-semibold text-text-muted truncate">{currentUser.email}</div>
-            {isEditingName && (
-              <div className="flex items-center gap-2 pt-1">
-                <motion.button
-                  whileHover={hasHover ? { scale: 1.02 } : undefined}
-                  whileTap={{ scale: 0.98 }}
-                  onClick={handleSaveName}
-                  disabled={saveStatus === "saving"}
-                  className="rounded-full bg-primary-400 px-4 py-1.5 text-xs font-bold uppercase tracking-wider text-black cursor-pointer disabled:opacity-50"
+          );
+        })()}
+      </div>
+
+      {/* Playlist Create/Rename Dialog */}
+      <Dialog open={playlistModal !== null} onOpenChange={(open) => { if (!open) setPlaylistModal(null); }}>
+        <DialogContent className="border-white/10 bg-[hsl(var(--surface-800))] text-[hsl(var(--text-high))] sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-sm font-extrabold uppercase tracking-wider text-white">
+              {playlistModal?.type === "create" ? "Create Playlist" : "Rename Playlist"}
+            </DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4 py-4">
+            <label className="block space-y-2">
+              <span className="text-xs font-bold text-zinc-400">Playlist Name</span>
+              <input
+                type="text"
+                value={playlistModal?.name || ""}
+                onChange={(e) => setPlaylistModal(prev => prev ? { ...prev, name: e.target.value } : null)}
+                placeholder="Enter playlist name..."
+                className="w-full rounded-xl bg-zinc-900/50 border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-white/20"
+                autoFocus
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    handleSavePlaylistModal();
+                  }
+                }}
+              />
+            </label>
+          </div>
+          <DialogFooter className="flex gap-2">
+            <button
+              onClick={() => setPlaylistModal(null)}
+              className="px-4 py-2 rounded-xl bg-white/5 border border-white/10 text-xs font-bold text-zinc-400 hover:text-white transition"
+            >
+              Cancel
+            </button>
+            <button
+              onClick={handleSavePlaylistModal}
+              disabled={!playlistModal?.name.trim()}
+              className="px-4 py-2 rounded-xl bg-white text-black text-xs font-bold hover:bg-neutral-200 transition disabled:opacity-50"
+            >
+              Save
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Data Backup & Sync Dialog */}
+      <Dialog open={isDataModalOpen} onOpenChange={(open) => { if (!open) setIsDataModalOpen(false); }}>
+        <DialogContent className="border-white/10 bg-[hsl(var(--surface-800))] text-[hsl(var(--text-high))] sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-sm font-extrabold uppercase tracking-wider text-white">Data Backup & Sync</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-6 py-4">
+            <div className="flex gap-2">
+              <button
+                onClick={onExportBackup}
+                className="flex-1 px-3 py-2.5 text-xs font-bold rounded-xl bg-surface-900 border border-white/5 text-[hsl(var(--text-high))] hover:bg-surface-700 transition cursor-pointer"
+              >
+                Export Data
+              </button>
+              <button
+                onClick={onImportBackup}
+                className="flex-1 px-3 py-2.5 text-xs font-bold rounded-xl bg-surface-900 border border-white/5 text-[hsl(var(--text-high))] hover:bg-surface-700 transition cursor-pointer"
+              >
+                Import Data
+              </button>
+            </div>
+
+            <div className="border-t border-white/5 pt-4 space-y-4">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-text-muted">Sync with iCloud</span>
+                <button
+                  onClick={() => setICloudEnabled(!iCloudEnabled)}
+                  className={`relative h-6 w-11 rounded-full transition-colors duration-200 cursor-pointer ${
+                    iCloudEnabled ? "bg-[#34C759]" : "bg-[#39393D]"
+                  }`}
                 >
-                  Save
-                </motion.button>
-                <motion.button
-                  whileHover={hasHover ? { scale: 1.02 } : undefined}
-                  whileTap={{ scale: 0.98 }}
-                  onClick={() => { setIsEditingName(false); setDisplayName(currentUser.displayName); }}
-                  className="rounded-full border border-border-subtle/10 hover:bg-white/5 px-4 py-1.5 text-xs font-bold uppercase tracking-wider text-text-muted hover:text-text-high cursor-pointer"
-                >
-                  Cancel
-                </motion.button>
+                  <motion.span
+                    animate={{ x: iCloudEnabled ? 20 : 0 }}
+                    transition={{ type: "spring", stiffness: 700, damping: 40 }}
+                    className="absolute top-[2px] left-[2px] h-5 w-5 rounded-full bg-white shadow-md"
+                  />
+                </button>
               </div>
-            )}
+
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-text-muted">Sync with Google Drive</span>
+                <button
+                  onClick={() => setGoogleDriveEnabled(!googleDriveEnabled)}
+                  className={`relative h-6 w-11 rounded-full transition-colors duration-200 cursor-pointer ${
+                    googleDriveEnabled ? "bg-[#34C759]" : "bg-[#39393D]"
+                  }`}
+                >
+                  <motion.span
+                    animate={{ x: googleDriveEnabled ? 20 : 0 }}
+                    transition={{ type: "spring", stiffness: 700, damping: 40 }}
+                    className="absolute top-[2px] left-[2px] h-5 w-5 rounded-full bg-white shadow-md"
+                  />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-text-muted">Sync with Dropbox</span>
+                <button
+                  onClick={() => setDropboxEnabled(!dropboxEnabled)}
+                  className={`relative h-6 w-11 rounded-full transition-colors duration-200 cursor-pointer ${
+                    dropboxEnabled ? "bg-[#34C759]" : "bg-[#39393D]"
+                  }`}
+                >
+                  <motion.span
+                    animate={{ x: dropboxEnabled ? 20 : 0 }}
+                    transition={{ type: "spring", stiffness: 700, damping: 40 }}
+                    className="absolute top-[2px] left-[2px] h-5 w-5 rounded-full bg-white shadow-md"
+                  />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-text-muted">Sync with Proton Drive</span>
+                <button
+                  onClick={() => setProtonEnabled(!protonEnabled)}
+                  className={`relative h-6 w-11 rounded-full transition-colors duration-200 cursor-pointer ${
+                    protonEnabled ? "bg-[#34C759]" : "bg-[#39393D]"
+                  }`}
+                >
+                  <motion.span
+                    animate={{ x: protonEnabled ? 20 : 0 }}
+                    transition={{ type: "spring", stiffness: 700, damping: 40 }}
+                    className="absolute top-[2px] left-[2px] h-5 w-5 rounded-full bg-white shadow-md"
+                  />
+                </button>
+              </div>
+            </div>
+          </div>
+          <DialogFooter>
+            <button
+              onClick={() => setIsDataModalOpen(false)}
+              className="w-full px-4 py-2.5 rounded-xl bg-white text-black hover:bg-neutral-200 text-xs font-bold transition cursor-pointer"
+            >
+              Close
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Edit Profile Dialog */}
+      <Dialog open={activeModal === "edit"} onOpenChange={(open) => { if (!open) setActiveModal(null); }}>
+        <DialogContent className="border-white/10 bg-[hsl(var(--surface-800))] text-[hsl(var(--text-high))] sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-sm font-extrabold uppercase tracking-wider text-white">Edit Profile</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4 py-4">
+            <label className="block space-y-2">
+              <span className="text-xs font-bold text-zinc-400">Display Name</span>
+              <input
+                type="text"
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                className="w-full rounded-xl bg-zinc-900/50 border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-white/20"
+              />
+            </label>
+            
+            <div className="space-y-2">
+              <span className="text-xs font-bold text-zinc-400 block">Blocked Characters</span>
+              <button
+                onClick={() => {
+                  localStorage.removeItem("klie_blocked_characters");
+                  window.dispatchEvent(new Event("storage"));
+                  alert("All characters unlocked.");
+                  window.location.reload();
+                }}
+                className="w-full py-2.5 rounded-xl bg-white/5 border border-white/10 text-zinc-300 hover:text-white text-xs font-bold transition cursor-pointer"
+              >
+                Unlock All Characters
+              </button>
+            </div>
+
             {saveMessage && (
-              <p className={`text-xs font-semibold mt-1 ${saveStatus === "error" ? "text-rose-400" : "text-emerald-400"}`}>{saveMessage}</p>
+              <p className={`text-xs font-bold ${saveStatus === "error" ? "text-rose-400" : "text-emerald-400"}`}>{saveMessage}</p>
             )}
           </div>
-        </div>
-      </div>
-
-      {/* Persona Maker */}
-      <div className={`${settingsCardClass} space-y-4`}>
-        <div>
-          <div className="text-[10px] uppercase tracking-[0.22em] text-text-muted font-bold">Define Your Persona (Personal Character Context)</div>
-          <p className="text-xs text-text-muted mt-1 font-semibold leading-relaxed">Define yourself so that chatbots are aware of who you are, your traits, and your appearance.</p>
-        </div>
-
-        <div className="grid gap-4 sm:grid-cols-2">
-          <label className="block space-y-1.5">
-            <span className="text-xs text-text-muted">Your Name</span>
-            <input
-              type="text"
-              value={persona.name}
-              onChange={(e) => setPersona({ ...persona, name: e.target.value })}
-              placeholder="Your name"
-              className="w-full rounded-xl bg-surface-900/45 px-3.5 py-2.5 text-xs text-text-high outline-none ring-1 ring-border-subtle/20 focus:ring-primary-500/50"
+          <DialogFooter className="flex justify-between items-center w-full">
+            <DeleteAccountDialog
+              onConfirm={handleDeleteAccount}
+              trigger={
+                <button
+                  disabled={deleteStatus === "deleting"}
+                  className="px-4 py-2 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 hover:bg-red-500/25 text-xs font-bold transition cursor-pointer"
+                >
+                  {deleteStatus === "deleting" ? "Deleting..." : "Delete Account"}
+                </button>
+              }
             />
-          </label>
+            <div className="flex gap-2">
+              <button
+                onClick={() => setActiveModal(null)}
+                className="px-4 py-2 rounded-xl bg-zinc-900 border border-white/5 text-zinc-400 hover:text-white text-xs font-bold transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => { handleSaveName(); setActiveModal(null); }}
+                disabled={saveStatus === "saving"}
+                className="px-4 py-2 rounded-xl bg-white text-black hover:bg-neutral-200 text-xs font-bold transition cursor-pointer"
+              >
+                Save
+              </button>
+            </div>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
-          <label className="block space-y-1.5">
-            <span className="text-xs text-text-muted">Your Sex / Gender Orientation</span>
-            <select
-              value={persona.sex}
-              onChange={(e) => setPersona({ ...persona, sex: e.target.value })}
-              className="w-full rounded-xl bg-surface-900/45 px-3.5 py-2.5 text-xs text-text-high outline-none ring-1 ring-border-subtle/20 focus:ring-primary-500/50 cursor-pointer"
-            >
-              <option value="">Select</option>
-              <option value="Male">Male</option>
-              <option value="Female">Female</option>
-              <option value="Non-binary">Non-binary</option>
-              <option value="Other">Other</option>
-            </select>
-          </label>
-        </div>
+      {/* Persona Dialog */}
+      <Dialog open={activeModal === "persona"} onOpenChange={(open) => { if (!open) setActiveModal(null); }}>
+        <DialogContent className="border-white/10 bg-[hsl(var(--surface-800))] text-[hsl(var(--text-high))] w-[95vw] sm:max-w-xl max-h-[90vh] sm:max-h-[85vh] !flex !flex-col overflow-hidden">
+          <DialogHeader className="flex-shrink-0">
+            <DialogTitle className="text-sm font-extrabold uppercase tracking-wider text-white">Define Your Persona</DialogTitle>
+          </DialogHeader>
+          <div className="flex-1 overflow-y-auto touch-pan-y space-y-4 py-4 pr-1">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="block space-y-1.5">
+                <span className="text-xs font-bold text-zinc-400">Your Name</span>
+                <input
+                  type="text"
+                  value={persona.name}
+                  onChange={(e) => setPersona({ ...persona, name: e.target.value })}
+                  placeholder="Your name"
+                  className="w-full rounded-xl bg-zinc-900/50 border border-white/10 px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-white/20"
+                />
+              </label>
 
-        <label className="block space-y-1.5">
-          <span className="text-xs text-text-muted">Short Bio / Background Description</span>
-          <textarea
-            value={persona.description}
-            onChange={(e) => setPersona({ ...persona, description: e.target.value })}
-            placeholder="Introduce yourself, your background, origins..."
-            rows={2}
-            className="w-full rounded-xl bg-surface-900/45 px-3.5 py-2.5 text-xs text-text-high outline-none ring-1 ring-border-subtle/20 focus:ring-primary-500/50 min-h-[60px]"
-          />
-        </label>
+              <label className="block space-y-1.5">
+                <span className="text-xs font-bold text-zinc-400">Your Sex / Gender Orientation</span>
+                <select
+                  value={persona.sex}
+                  onChange={(e) => setPersona({ ...persona, sex: e.target.value })}
+                  className="w-full rounded-xl bg-zinc-900/50 border border-white/10 px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-white/20 cursor-pointer"
+                >
+                  <option value="">Select</option>
+                  <option value="Male">Male</option>
+                  <option value="Female">Female</option>
+                  <option value="Non-binary">Non-binary</option>
+                  <option value="Other">Other</option>
+                </select>
+              </label>
+            </div>
 
-        <label className="block space-y-1.5">
-          <span className="text-xs text-text-muted">Personality Traits / Attributes</span>
-          <textarea
-            value={persona.personality}
-            onChange={(e) => setPersona({ ...persona, personality: e.target.value })}
-            placeholder="Define your traits (e.g. friendly, quiet, adventurous, creative...)"
-            rows={2}
-            className="w-full rounded-xl bg-surface-900/45 px-3.5 py-2.5 text-xs text-text-high outline-none ring-1 ring-border-subtle/20 focus:ring-primary-500/50 min-h-[60px]"
-          />
-        </label>
+            <label className="block space-y-1.5">
+              <span className="text-xs font-bold text-zinc-400">Short Bio / Background Description</span>
+              <textarea
+                value={persona.description}
+                onChange={(e) => setPersona({ ...persona, description: e.target.value })}
+                placeholder="Introduce yourself, your background, origins..."
+                rows={2}
+                className="w-full rounded-xl bg-zinc-900/50 border border-white/10 px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-white/20 min-h-[50px]"
+              />
+            </label>
 
-        <div className="grid gap-4 sm:grid-cols-3">
-          <label className="block space-y-1.5">
-            <span className="text-xs text-text-muted">Appearance & Body</span>
-            <textarea
-              value={persona.body}
-              onChange={(e) => setPersona({ ...persona, body: e.target.value })}
-              placeholder="Height, hair style, eyes..."
-              rows={2}
-              className="w-full rounded-xl bg-surface-900/45 px-3.5 py-2.5 text-xs text-text-high outline-none ring-1 ring-border-subtle/20 focus:ring-primary-500/50 min-h-[50px]"
-            />
-          </label>
+            <label className="block space-y-1.5">
+              <span className="text-xs font-bold text-zinc-400">Personality Traits / Attributes</span>
+              <textarea
+                value={persona.personality}
+                onChange={(e) => setPersona({ ...persona, personality: e.target.value })}
+                placeholder="Define your traits (e.g. friendly, quiet, adventurous, creative...)"
+                rows={2}
+                className="w-full rounded-xl bg-zinc-900/50 border border-white/10 px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-white/20 min-h-[50px]"
+              />
+            </label>
 
-          <label className="block space-y-1.5">
-            <span className="text-xs text-text-muted">Clothing & Apparel</span>
-            <textarea
-              value={persona.clothing}
-              onChange={(e) => setPersona({ ...persona, clothing: e.target.value })}
-              placeholder="Favorite outfit, accessories..."
-              rows={2}
-              className="w-full rounded-xl bg-surface-900/45 px-3.5 py-2.5 text-xs text-text-high outline-none ring-1 ring-border-subtle/20 focus:ring-primary-500/50 min-h-[50px]"
-            />
-          </label>
+            <div className="grid gap-4 sm:grid-cols-3">
+              <label className="block space-y-1.5">
+                <span className="text-xs font-bold text-zinc-400">Appearance & Body</span>
+                <textarea
+                  value={persona.body}
+                  onChange={(e) => setPersona({ ...persona, body: e.target.value })}
+                  placeholder="Height, hair style, eyes..."
+                  rows={2}
+                  className="w-full rounded-xl bg-zinc-900/50 border border-white/10 px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-white/20 min-h-[50px]"
+                />
+              </label>
 
-          <label className="block space-y-1.5">
-            <span className="text-xs text-text-muted">Gadgets & Carried Items</span>
-            <textarea
-              value={persona.gadgets}
-              onChange={(e) => setPersona({ ...persona, gadgets: e.target.value })}
-              placeholder="Phone, keys, tools..."
-              rows={2}
-              className="w-full rounded-xl bg-surface-900/45 px-3.5 py-2.5 text-xs text-text-high outline-none ring-1 ring-border-subtle/20 focus:ring-primary-500/50 min-h-[50px]"
-            />
-          </label>
-        </div>
+              <label className="block space-y-1.5">
+                <span className="text-xs font-bold text-zinc-400">Clothing & Apparel</span>
+                <textarea
+                  value={persona.clothing}
+                  onChange={(e) => setPersona({ ...persona, clothing: e.target.value })}
+                  placeholder="Favorite outfit, accessories..."
+                  rows={2}
+                  className="w-full rounded-xl bg-zinc-900/50 border border-white/10 px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-white/20 min-h-[50px]"
+                />
+              </label>
 
-        <div className="flex items-center justify-between pt-2">
-          <div className="text-xs font-semibold">
+              <label className="block space-y-1.5">
+                <span className="text-xs font-bold text-zinc-400">Gadgets & Carried Items</span>
+                <textarea
+                  value={persona.gadgets}
+                  onChange={(e) => setPersona({ ...persona, gadgets: e.target.value })}
+                  placeholder="Phone, keys, tools..."
+                  rows={2}
+                  className="w-full rounded-xl bg-zinc-900/50 border border-white/10 px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-white/20 min-h-[50px]"
+                />
+              </label>
+            </div>
             {personaSaveMessage && (
-              <span className={personaSaveStatus === "success" ? "text-emerald-400 font-bold" : "text-rose-400 font-bold"}>
-                {personaSaveMessage}
-              </span>
+              <p className={`text-xs font-bold ${personaSaveStatus === "success" ? "text-emerald-400" : "text-rose-400"}`}>{personaSaveMessage}</p>
             )}
           </div>
-          <motion.button
-            whileHover={hasHover ? { scale: 1.02 } : undefined}
-            whileTap={{ scale: 0.98 }}
-            onClick={handleSavePersona}
-            disabled={personaSaveStatus === "saving"}
-            className="rounded-full bg-primary-400 text-black px-6 py-2 text-xs font-bold uppercase tracking-wider hover:bg-primary-500 transition-colors disabled:opacity-50 cursor-pointer"
+          <DialogFooter className="flex-shrink-0 flex justify-end gap-2 pt-2 border-t border-white/5">
+            <button
+              onClick={() => setActiveModal(null)}
+              className="px-4 py-2 rounded-xl bg-zinc-900 border border-white/5 text-zinc-400 hover:text-white text-xs font-bold transition cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              onClick={() => { handleSavePersona(); setActiveModal(null); }}
+              disabled={personaSaveStatus === "saving"}
+              className="px-4 py-2 rounded-xl bg-white text-black hover:bg-neutral-200 text-xs font-bold transition cursor-pointer"
+            >
+              {personaSaveStatus === "saving" ? "Saving..." : "Save Persona"}
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Emochi+ Subscription Dialog */}
+      <Dialog open={activeModal === "emochi"} onOpenChange={(open) => { if (!open) { setActiveModal(null); setTicketTilt({ x: 0, y: 0 }); } }}>
+        <DialogContent className="border-none bg-transparent p-0 shadow-none sm:max-w-md focus:outline-none overflow-visible">
+          <div
+            onMouseMove={(e) => {
+              if (window.innerWidth < 768) return;
+              const card = e.currentTarget;
+              const rect = card.getBoundingClientRect();
+              const x = e.clientX - rect.left - rect.width / 2;
+              const y = e.clientY - rect.top - rect.height / 2;
+              const tiltX = (y / (rect.height / 2)) * -15;
+              const tiltY = (x / (rect.width / 2)) * 15;
+              setTicketTilt({ x: tiltX, y: tiltY });
+            }}
+            onMouseLeave={() => setTicketTilt({ x: 0, y: 0 })}
+            style={{
+              transform: `perspective(1000px) rotateX(${ticketTilt.x}deg) rotateY(${ticketTilt.y}deg)`,
+              transformStyle: "preserve-3d",
+              transition: "transform 0.05s ease-out"
+            }}
+            className="relative bg-[#ebdcb9] text-zinc-900 rounded-[32px] p-8 shadow-2xl border-4 border-double border-zinc-700/30 overflow-visible select-none [background-image:linear-gradient(rgba(235,220,185,0.85),rgba(235,220,185,0.85)),repeating-linear-gradient(0deg,transparent,transparent_2px,rgba(0,0,0,0.03)_2px,rgba(0,0,0,0.03)_4px),repeating-linear-gradient(90deg,transparent,transparent_2px,rgba(0,0,0,0.03)_2px,rgba(0,0,0,0.03)_4px)]"
           >
-            {personaSaveStatus === "saving" ? "Saving..." : "Save Persona"}
-          </motion.button>
-        </div>
-      </div>
+            {/* Semicircle punch holes on sides */}
+            <div className="absolute top-1/2 left-0 -translate-x-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/85 border-r-2 border-zinc-700/20 z-20" />
+            <div className="absolute top-1/2 right-0 translate-x-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/85 border-l-2 border-zinc-700/20 z-20" />
 
-      <div className={settingsCardClass}>
-        <div className="text-[10px] uppercase tracking-[0.22em] text-text-muted font-bold">Plan</div>
-        <div className="mt-3 flex items-center justify-between">
-          <div>
-            <div className="font-display text-xl font-black text-primary-400">{planLabel}</div>
-            <div className="text-xs font-bold text-text-muted capitalize">{planStatus}</div>
-          </div>
-          {deviceType !== "phone" && deviceType !== "tablet" && (
-            <motion.button
-              whileHover={hasHover ? { scale: 1.02 } : undefined}
-              whileTap={{ scale: 0.98 }}
-              onClick={() => {
-                openUrl("https://revtechcompany.com/account");
-              }}
-              className="rounded-full bg-white/5 border border-border-subtle/10 px-5 py-2.5 text-xs font-bold uppercase tracking-wider text-text-high hover:bg-white/10 transition-colors inline-block text-center cursor-pointer"
-            >
-              Manage Subscription
-            </motion.button>
-          )}
-        </div>
-      </div>
+            {/* Ticket Header */}
+            <div className="text-center pb-4 border-b-2 border-dashed border-zinc-700/30">
+              <span className="text-[10px] font-black uppercase tracking-widest text-zinc-600">★ KLIE ★</span>
+              <h2 className="text-sm font-black uppercase tracking-widest text-zinc-900 mt-1 truncate">
+                {currentUser.displayName || currentUser.email || "KLIE USER"}
+              </h2>
+            </div>
 
-      <div className={settingsCardClass}>
-        <div className="text-[10px] uppercase tracking-[0.22em] text-text-muted font-bold">Metadata & Support</div>
-        <div className="mt-3 space-y-3">
-          <div className="flex items-center justify-between text-xs font-semibold gap-4 min-w-0">
-            <span className="text-text-muted flex-shrink-0">User ID</span>
-            <span className="text-text-high font-mono select-all truncate max-w-[240px] text-right" title={currentUser.id}>{currentUser.id}</span>
+            {/* Ticket Metadata Grid */}
+            <div className="grid grid-cols-3 gap-2 py-4 border-b border-dashed border-zinc-700/20 text-center text-[9px] font-bold text-zinc-700 uppercase tracking-wider">
+              <div className="border-r border-zinc-700/20">
+                <div>DATE</div>
+                <div className="text-[10px] font-black text-zinc-950 mt-0.5">04 JUL 26</div>
+              </div>
+              <div className="border-r border-zinc-700/20">
+                <div>TICKET NO.</div>
+                <div className="text-[10px] font-black text-zinc-950 mt-0.5">#00938472</div>
+              </div>
+              <div>
+                <div>TIER</div>
+                <div className="text-[10px] font-black text-zinc-950 mt-0.5">{planLabel}</div>
+              </div>
+            </div>
+
+            {/* Ticket Body */}
+            <div className="py-6 text-center space-y-4">
+              <div className="w-14 h-14 rounded-full bg-zinc-950 text-[#FFE202] flex items-center justify-center mx-auto text-xl font-bold shadow-lg shadow-zinc-950/20">
+                ★
+              </div>
+              <div>
+                <div className="text-xl font-display font-black tracking-wider text-zinc-950 uppercase">{planLabel} PLAN</div>
+                <div className="inline-block bg-zinc-950 text-white text-[8px] font-black px-3 py-1 rounded-full uppercase tracking-widest mt-2">
+                  Status: {planStatus}
+                </div>
+              </div>
+              <p className="text-[10px] text-zinc-700 leading-relaxed font-extrabold max-w-xs mx-auto">
+                Klie {planLabel === "PRO" ? "Pro" : planLabel} gives you unlimited custom characters, premium voice synthesis, and early access to experimental features.
+              </p>
+            </div>
+
+            {/* Barcode Section */}
+            <div className="pb-6 text-center">
+              <div className="h-10 w-full bg-zinc-950 [background-image:repeating-linear-gradient(90deg,transparent,transparent_2px,#000_2px,#000_3px,transparent_3px,transparent_6px,#000_6px,#000_10px)] opacity-90 rounded-sm mb-1.5" />
+              <span className="text-[8px] font-extrabold text-zinc-600 tracking-[0.25em]">* KL-{planLabel}-PASS *</span>
+            </div>
+
+            {/* Ticket Footer / Action */}
+            <div className="pt-4 border-t-2 border-dashed border-zinc-700/30 flex justify-center">
+              <button
+                onClick={() => { setActiveModal(null); setTicketTilt({ x: 0, y: 0 }); }}
+                className="w-full px-6 py-3 rounded-2xl bg-zinc-950 hover:bg-zinc-900 text-white text-xs font-black transition cursor-pointer shadow-lg shadow-zinc-950/20 uppercase tracking-widest"
+              >
+                Close Ticket
+              </button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Wallet Dialog */}
+      <Dialog open={activeModal === "wallet"} onOpenChange={(open) => { if (!open) setActiveModal(null); }}>
+        <DialogContent className="border-white/10 bg-[hsl(var(--surface-800))] text-[hsl(var(--text-high))] sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-sm font-extrabold uppercase tracking-wider text-white">Fidelity</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-6 py-4 text-center">
+            <div>
+              <div className="text-zinc-500 font-extrabold uppercase tracking-widest text-[9px]">Points Balance</div>
+              <div className="text-4xl font-display font-black text-[#FFE202] mt-1">{currentUser.points || 0} <span className="text-xs text-zinc-500 uppercase font-bold">Points</span></div>
+              <p className="text-[10px] text-zinc-400 leading-relaxed font-semibold mt-2 max-w-xs mx-auto">
+                Earn points automatically for sending messages!
+              </p>
+            </div>
+
+            <div className="pt-5 border-t border-white/5 text-left space-y-2">
+              <span className="text-[9px] text-zinc-500 font-extrabold uppercase tracking-wider block">Promo Code</span>
+              <div className="flex gap-2">
+                <div className="flex-1 font-mono text-xs font-bold text-primary-400 bg-zinc-900 border border-white/5 rounded-xl px-3 py-2 flex items-center select-all">
+                  {currentUser.promoCode || "KLIE-MEMBER"}
+                </div>
+                <button
+                  onClick={handleCopyPromo}
+                  className="px-3 py-2 rounded-xl bg-white/5 border border-white/10 hover:bg-white/10 text-xs font-bold transition cursor-pointer"
+                >
+                  {promoCopied ? "Copied" : "Copy"}
+                </button>
+              </div>
+            </div>
+          </div>
+          <DialogFooter>
+            <button
+              onClick={() => setActiveModal(null)}
+              className="w-full px-4 py-2.5 rounded-xl bg-white text-black hover:bg-neutral-200 text-xs font-bold transition cursor-pointer"
+            >
+              Close
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Model Dialog */}
+      <Dialog open={activeModal === "model"} onOpenChange={(open) => { if (!open) setActiveModal(null); }}>
+        <DialogContent className="border-white/10 bg-[hsl(var(--surface-800))] text-[hsl(var(--text-high))] sm:max-w-lg max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle className="text-sm font-extrabold uppercase tracking-wider text-white">Active LLM Model</DialogTitle>
+          </DialogHeader>
+          
+          <div className="space-y-5 py-4">
+            {/* Header info */}
+            <div className="flex items-center justify-between gap-4">
+              <span className={`text-[10px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-full border inline-flex items-center gap-1.5 ${
+                aiEngine === "cloud"
+                  ? "bg-blue-500/10 border-blue-500/30 text-blue-400"
+                  : "bg-emerald-500/10 border-emerald-500/30 text-emerald-400"
+              }`}>
+                {aiEngine === "cloud" ? (
+                  <>
+                    <svg className="w-3 h-3 fill-current" viewBox="0 0 24 24">
+                      <path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/>
+                    </svg>
+                    Cloud AI · {cloudProvider}
+                  </>
+                ) : (
+                  <>
+                    <svg className="w-3 h-3 fill-current" viewBox="0 0 24 24">
+                      <path d="M11.5 2L2 13h9v9l9.5-11h-9V2z"/>
+                    </svg>
+                    Local AI
+                  </>
+                )}
+              </span>
+
+              {aiEngine === "local" && (
+                <div className={`flex-shrink-0 flex items-center gap-2 text-xs font-bold ${modelStatus?.installed ? "text-emerald-400" : "text-amber-400"}`}>
+                  <span className={`h-2 w-2 rounded-full ${modelStatus?.installed ? "bg-emerald-400" : "bg-amber-400"}`} />
+                  {modelStatus === null ? "Checking…" : modelStatus.installed ? `Installed (${formatBytes(modelStatus.size_bytes)})` : "Not installed"}
+                </div>
+              )}
+              {aiEngine === "cloud" && (
+                <div className={`flex-shrink-0 flex items-center gap-2 text-xs font-bold ${cloudApiKey.trim() ? "text-emerald-400" : "text-amber-400"}`}>
+                  <span className={`h-2 w-2 rounded-full ${cloudApiKey.trim() ? "bg-emerald-400" : "bg-amber-400"}`} />
+                  {cloudApiKey.trim() ? "API Key Set" : "No API Key"}
+                </div>
+              )}
+            </div>
+
+            {/* Engine Switcher */}
+            <div className="flex gap-2 bg-zinc-900 border border-white/5 p-1 rounded-full">
+              <button
+                type="button"
+                disabled={modelStatus !== null && modelStatus.device_ram_gb < 6.0}
+                onClick={() => {
+                  setAiEngine("local");
+                  localStorage.setItem("klie.aiEngine", "local");
+                }}
+                className={`flex-1 py-2 rounded-full text-xs font-bold transition-all duration-200 cursor-pointer inline-flex items-center justify-center gap-1.5 ${
+                  aiEngine === "local"
+                    ? "bg-[#FFE202] text-black shadow-sm"
+                    : "text-zinc-400 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed"
+                }`}
+              >
+                <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
+                  <path d="M11.5 2L2 13h9v9l9.5-11h-9V2z" />
+                </svg>
+                Local AI
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAiEngine("cloud");
+                  localStorage.setItem("klie.aiEngine", "cloud");
+                }}
+                className={`flex-1 py-2 rounded-full text-xs font-bold transition-all duration-200 cursor-pointer inline-flex items-center justify-center gap-1.5 ${
+                  aiEngine === "cloud"
+                    ? "bg-[#FFE202] text-black shadow-sm"
+                    : "text-zinc-400 hover:text-white"
+                }`}
+              >
+                <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
+                  <path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z" />
+                </svg>
+                Cloud AI
+              </button>
+            </div>
+
+            {modelStatus !== null && modelStatus.device_ram_gb < 6.0 && (
+              <p className="text-[10px] text-rose-400 font-bold uppercase tracking-wider">
+                RAM &lt; 6 GB ({modelStatus.device_ram_gb.toFixed(1)} GB). Local AI disabled.
+              </p>
+            )}
+
+            {aiEngine === "cloud" ? (
+              <div className="space-y-3">
+                {cloudProviders.filter(p => p.active).length === 0 && (
+                  <div className="rounded-xl bg-amber-500/10 border border-amber-500/20 px-4 py-3 text-xs text-amber-400 font-semibold">
+                    No active provider. Add one below to use Cloud AI.
+                  </div>
+                )}
+
+                {/* Cloud Provider List */}
+                {cloudProviders.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className={`rounded-xl border px-4 py-3 flex items-center gap-3 transition-all ${
+                      entry.active
+                        ? "bg-[#FFE202]/5 border-[#FFE202]/30"
+                        : "bg-zinc-900 border-white/5"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const updated = cloudProviders.map(p => ({ ...p, active: p.id === entry.id ? !p.active : false }));
+                        saveCloudProviders(updated);
+                      }}
+                      className={`flex-shrink-0 h-4 w-4 rounded-full border-2 transition-all ${
+                        entry.active
+                          ? "bg-[#FFE202] border-[#FFE202]"
+                          : "bg-transparent border-white/20 hover:border-[#FFE202]/50"
+                      }`}
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="text-xs font-bold text-white truncate">
+                        {entry.label || entry.provider}
+                        {entry.active && <span className="ml-2 text-[9px] text-[#FFE202] font-bold uppercase tracking-wider">Active</span>}
+                        {(entry.provider === "gemini" || entry.provider === "cerebras") && (
+                          <span className="ml-1.5 inline-flex items-center rounded-full bg-emerald-500/15 border border-emerald-500/20 px-1.5 py-0.5 text-[8px] font-black tracking-wider text-emerald-400 uppercase">★ Recommended</span>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-zinc-500 font-semibold">{entry.provider} · ••••{entry.key.slice(-4)} {(entry.provider === "gemini" ? "· 250K TPM free" : entry.provider === "cerebras" ? "· 30K TPM free" : "")}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => saveCloudProviders(cloudProviders.filter(p => p.id !== entry.id))}
+                      className="flex-shrink-0 text-zinc-500 hover:text-rose-400 transition-colors text-xs font-bold cursor-pointer"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))}
+
+                {/* Add new provider form */}
+                {addingProvider ? (
+                  <div className="rounded-xl bg-zinc-900 border border-white/5 p-4 space-y-3">
+                    <div className="text-[10px] uppercase tracking-wider text-zinc-500 font-bold">New Provider</div>
+                    <input
+                      type="text"
+                      placeholder="Label (e.g. Groq Free)"
+                      value={newProviderLabel}
+                      onChange={e => setNewProviderLabel(e.target.value)}
+                      className="w-full bg-zinc-950 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-[#FFE202]"
+                    />
+                    <select
+                      value={newProviderType}
+                      onChange={e => setNewProviderType(e.target.value)}
+                      className="w-full bg-zinc-950 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-[#FFE202]"
+                    >
+                      <option value="openai">OpenAI compatible</option>
+                      <option value="groq">Groq — 6K TPM free</option>
+                      <option value="openrouter">OpenRouter — 20 RPM free</option>
+                      <option value="anthropic">Anthropic</option>
+                      <option value="gemini">Google Gemini ★ Recommended — 250K TPM free</option>
+                      <option value="mistral">Mistral AI</option>
+                      <option value="cohere">Cohere</option>
+                      <option value="together">Together AI</option>
+                      <option value="deepseek">DeepSeek</option>
+                      <option value="perplexity">Perplexity</option>
+                      <option value="fireworks">Fireworks AI</option>
+                      <option value="novita">Novita AI</option>
+                      <option value="huggingface">Hugging Face — 50 req/day</option>
+                      <option value="xai">xAI Grok</option>
+                      <option value="sambanova">SambaNova AI</option>
+                      <option value="deepinfra">DeepInfra</option>
+                      <option value="cerebras">Cerebras ★ Recommended — 30K TPM free · 1M/day</option>
+                      <option value="ollama">Ollama (Local custom)</option>
+                      <option value="cloudflare">Cloudflare Workers AI</option>
+                    </select>
+                    <input
+                      type="password"
+                      placeholder="API Key"
+                      value={newProviderKey}
+                      onChange={e => setNewProviderKey(e.target.value)}
+                      className="w-full bg-zinc-950 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-[#FFE202]"
+                    />
+                    <div className="flex gap-2 pt-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!newProviderKey.trim()) return;
+                          const newItem = {
+                            id: Date.now().toString(),
+                            provider: newProviderType,
+                            key: newProviderKey.trim(),
+                            active: cloudProviders.length === 0,
+                            label: newProviderLabel.trim() || newProviderType,
+                          };
+                          saveCloudProviders([...cloudProviders, newItem]);
+                          setAddingProvider(false);
+                          setNewProviderLabel("");
+                          setNewProviderKey("");
+                        }}
+                        className="rounded-full bg-[#FFE202] text-black text-xs font-bold px-4 py-2 hover:bg-yellow-400 cursor-pointer"
+                      >
+                        Add
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAddingProvider(false)}
+                        className="rounded-full bg-white/5 text-zinc-400 text-xs font-bold px-4 py-2 hover:bg-white/10 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setAddingProvider(true)}
+                    className="w-full rounded-xl border border-dashed border-white/10 py-2.5 text-xs text-zinc-500 font-bold hover:border-[#FFE202]/40 hover:text-[#FFE202] transition-all cursor-pointer"
+                  >
+                    + Add Provider
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                {downloadProgress !== null && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-bold text-zinc-400 uppercase tracking-wider">
+                      <span>Downloading…</span>
+                      <span>{downloadProgress.toFixed(1)}%</span>
+                    </div>
+                    <div className="h-2 rounded-full bg-zinc-900 border border-white/5 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-[#FFE202] transition-all duration-300"
+                        style={{ width: `${downloadProgress}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {downloadError && (
+                  <p className="text-xs font-semibold text-rose-400">{downloadError}</p>
+                )}
+
+                {!modelStatus?.installed && downloadProgress === null && (
+                  <button
+                    onClick={handleInstallModel}
+                    className="w-full rounded-xl bg-[#FFE202] text-black py-2.5 text-xs font-bold uppercase tracking-wider hover:bg-yellow-400 cursor-pointer transition-colors"
+                  >
+                    Install AI Model
+                  </button>
+                )}
+
+                {modelStatus?.installed && downloadProgress === null && (
+                  <button
+                    onClick={handleDeleteModel}
+                    className="w-full rounded-xl bg-rose-500/10 border border-rose-500/20 py-2.5 text-xs font-bold uppercase tracking-wider text-rose-400 hover:bg-rose-500/20 cursor-pointer transition-all"
+                  >
+                    Delete AI Model
+                  </button>
+                )}
+
+                {/* Model configurations */}
+                <div className="grid gap-4 sm:grid-cols-2 border-t border-white/5 pt-4">
+                  <div className="space-y-1.5 min-w-0">
+                    <span className="text-[10px] uppercase tracking-wider text-zinc-500 font-bold block">System Detection</span>
+                    <div className="text-xs font-semibold text-white space-y-1">
+                      <div>OS: <span className="text-[#FFE202]">{modelStatus?.device_os || "Detecting..."}</span></div>
+                      <div>RAM: <span className="text-[#FFE202]">{modelStatus ? `${modelStatus.device_ram_gb.toFixed(1)} GB` : "..."}</span></div>
+                      <div>Device class: <span className="text-[#FFE202]">{modelStatus?.device_strength || "..."}</span></div>
+                    </div>
+                  </div>
+                  <div className="space-y-1.5 min-w-0">
+                    <span className="text-[10px] uppercase tracking-wider text-zinc-500 font-bold block">Recommended Model</span>
+                    <div className="text-xs font-semibold text-white space-y-1">
+                      <div className="break-all whitespace-normal">Repo: <span className="text-[#FFE202] font-mono text-[9px] break-all whitespace-normal block mt-0.5">{modelStatus?.repo || "..."}</span></div>
+                      <div className="break-all whitespace-normal">Model: <span className="text-[#FFE202] font-mono text-[9px] break-all whitespace-normal block mt-0.5">{modelStatus?.filename || "..."}</span></div>
+                      <div>Format: <span className="text-[#FFE202]">{modelStatus?.is_mlx ? "Apple MLX Native" : "GGUF format"}</span></div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="border-t border-white/5 pt-4">
+                  <div className="flex justify-between items-center mb-3">
+                    <label className="text-[10px] uppercase tracking-wider text-zinc-500 font-bold block">Context Tokens Size</label>
+                    <span className="text-xs font-bold text-[#FFE202]">{selectedContext} Tokens</span>
+                  </div>
+                  {(() => {
+                    const opts = ["4K", "8K", "16K", "32K", "64K", "128K"];
+                    const labels = ["4K", "8K", "16K", "32K", "64K", "128K"];
+                    const THUMB = 16;
+                    const activeIdx = opts.indexOf(selectedContext) !== -1 ? opts.indexOf(selectedContext) : 1;
+
+                    const handleTrackClick = (e: React.MouseEvent<HTMLDivElement>) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const x = e.clientX - rect.left;
+                      const pct = Math.max(0, Math.min(1, x / rect.width));
+                      setSelectedContext(opts[Math.round(pct * 5)]);
+                    };
+
+                    return (
+                      <div style={{ paddingLeft: THUMB / 2, paddingRight: THUMB / 2 }}>
+                        {/* Track area */}
+                        <div
+                          className="relative h-4 cursor-pointer"
+                          onClick={handleTrackClick}
+                          style={{ marginLeft: -THUMB / 2, marginRight: -THUMB / 2 }}
+                        >
+                          {/* Base track */}
+                          <div
+                            className="absolute top-1/2 -translate-y-1/2 h-[3px] bg-zinc-800 rounded-full"
+                            style={{ left: THUMB / 2, right: THUMB / 2 }}
+                          />
+                          {/* Filled track */}
+                          <div
+                            className="absolute top-1/2 -translate-y-1/2 h-[3px] bg-[#FFE202] rounded-full transition-all duration-150"
+                            style={{ left: THUMB / 2, width: `calc(${(activeIdx / 5)} * (100% - ${THUMB}px))` }}
+                          />
+                          {/* Thumb */}
+                          <div
+                            className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-white shadow-md border border-black/20 transition-all duration-150"
+                            style={{ left: `calc(${(activeIdx / 5) * 100}%)` }}
+                          />
+                        </div>
+                        {/* Labels aligned mathematically under thumb stops */}
+                        <div className="relative text-[9px] text-zinc-500 font-bold mt-1 h-3.5">
+                          {labels.map((label, i) => (
+                            <span
+                              key={label}
+                              className={`absolute -translate-x-1/2 cursor-pointer select-none transition-colors text-center ${i === activeIdx ? "text-[#FFE202]" : ""}`}
+                              style={{ left: `${(i / 5) * 100}%` }}
+                              onClick={() => setSelectedContext(opts[i])}
+                            >
+                              {label}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              </>
+            )}
           </div>
 
-          <div className="grid grid-cols-2 gap-2 pt-2 border-t border-border-subtle/10">
+          <DialogFooter className="pt-2 border-t border-white/5">
             <button
-              onClick={() => openUrl("https://revtechcompany.com/terms")}
-              className="py-2.5 text-[10px] font-bold uppercase tracking-wider rounded-lg bg-white/5 border border-border-subtle/10 text-text-muted hover:text-text-high hover:bg-white/10 transition cursor-pointer text-center"
+              onClick={() => setActiveModal(null)}
+              className="w-full px-4 py-2.5 rounded-xl bg-white text-black hover:bg-neutral-200 text-xs font-bold transition cursor-pointer"
             >
-              Terms of Service
+              Close
             </button>
-            <button
-              onClick={() => openUrl("https://revtechcompany.com/privacy")}
-              className="py-2.5 text-[10px] font-bold uppercase tracking-wider rounded-lg bg-white/5 border border-border-subtle/10 text-text-muted hover:text-text-high hover:bg-white/10 transition cursor-pointer text-center"
-            >
-              Privacy Policy
-            </button>
-            <button
-              onClick={() => openUrl("mailto:revtechcompany@icloud.com")}
-              className="col-span-2 py-2.5 text-[10px] font-bold uppercase tracking-wider rounded-lg bg-[#E53E3E]/10 border border-[#E53E3E]/20 text-[#E53E3E] hover:bg-[#E53E3E]/20 transition cursor-pointer text-center"
-            >
-              Report Bug / Abuse
-            </button>
-          </div>
-        </div>
-      </div>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
 
-function SettingsPage({ isSafe: _isSafe, setIsSafe: _setIsSafe, appLanguage, setAppLanguage, notificationsEnabled, setNotificationsEnabled, iCloudEnabled, setICloudEnabled, googleDriveEnabled, setGoogleDriveEnabled, dropboxEnabled, setDropboxEnabled, protonEnabled, setProtonEnabled, onExportBackup, onImportBackup, selectedQuant, setSelectedQuant, selectedContext, setSelectedContext }: SettingsPageProps) {
-  const [modelStatus, setModelStatus] = useState<{
+function SettingsPage({ currentUser, isSafe: _isSafe, setIsSafe: _setIsSafe, appLanguage, setAppLanguage, notificationsEnabled, setNotificationsEnabled, iCloudEnabled, setICloudEnabled, googleDriveEnabled, setGoogleDriveEnabled, dropboxEnabled, setDropboxEnabled, protonEnabled, setProtonEnabled, onExportBackup, onImportBackup, selectedQuant, setSelectedQuant, selectedContext, setSelectedContext }: SettingsPageProps) {
+  const [modelStatus, setModelStatusState] = useState<{
     installed: boolean;
     path: string;
     size_bytes: number;
@@ -4555,8 +7132,71 @@ function SettingsPage({ isSafe: _isSafe, setIsSafe: _setIsSafe, appLanguage, set
     device_ram_gb: number;
     device_strength: string;
   } | null>(null);
+  const setModelStatus = (status: any) => {
+    setModelStatusState(status);
+    if (status && typeof status === "object") {
+      localStorage.setItem("klie.localModelDownloaded", status.installed ? "true" : "false");
+    } else if (typeof status === "string" && status.includes("installed")) {
+      localStorage.setItem("klie.localModelDownloaded", "true");
+    } else {
+      localStorage.setItem("klie.localModelDownloaded", "false");
+    }
+    window.dispatchEvent(new Event("storage"));
+  };
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
   const [downloadError, setDownloadError] = useState("");
+  const [localAiHost, setLocalAiHost] = useState("127.0.0.1");
+
+  useEffect(() => {
+    invoke<string>("get_local_ai_host")
+      .then(setLocalAiHost)
+      .catch(console.error);
+  }, []);
+
+  const [aiEngine, setAiEngine] = useState<"local" | "cloud">((typeof window !== "undefined" && window.localStorage.getItem("klie.aiEngine")) as any || "local");
+
+  type CloudProviderEntry = { id: string; provider: string; key: string; active: boolean; label: string };
+  const loadCloudProviders = (): CloudProviderEntry[] => {
+    try {
+      const raw = userStorage.getItem("klie.cloudProviders");
+      if (raw) return JSON.parse(raw);
+    } catch {}
+    // Migrate legacy single key
+    const legacyProvider = userStorage.getItem("klie.cloudAIProvider");
+    const legacyKey = userStorage.getItem("klie.cloudAIKey");
+    if (legacyKey) {
+      return [{ id: "1", provider: legacyProvider || "openai", key: legacyKey, active: true, label: legacyProvider || "openai" }];
+    }
+    return [];
+  };
+  const [cloudProviders, setCloudProviders] = useState<CloudProviderEntry[]>(loadCloudProviders);
+  const [addingProvider, setAddingProvider] = useState(false);
+  const [newProviderType, setNewProviderType] = useState("openai");
+  const [newProviderKey, setNewProviderKey] = useState("");
+  const [newProviderLabel, setNewProviderLabel] = useState("");
+
+  const saveCloudProviders = (list: CloudProviderEntry[]) => {
+    setCloudProviders(list);
+    userStorage.setItem("klie.cloudProviders", JSON.stringify(list));
+    const active = list.find(p => p.active);
+    if (active) {
+      userStorage.setItem("klie.cloudAIProvider", active.provider);
+      userStorage.setItem("klie.cloudAIKey", active.key);
+    } else {
+      userStorage.removeItem("klie.cloudAIProvider");
+      userStorage.removeItem("klie.cloudAIKey");
+    }
+  };
+
+  const cloudApiKey = cloudProviders.find(p => p.active)?.key || "";
+  const cloudProvider = cloudProviders.find(p => p.active)?.provider || "openai";
+
+  useEffect(() => {
+    if (modelStatus && modelStatus.device_ram_gb < 6.0 && aiEngine !== "cloud") {
+      setAiEngine("cloud");
+      localStorage.setItem("klie.aiEngine", "cloud");
+    }
+  }, [modelStatus, aiEngine]);
 
   useEffect(() => {
     invoke<any>("get_model_status")
@@ -4625,106 +7265,367 @@ function SettingsPage({ isSafe: _isSafe, setIsSafe: _setIsSafe, appLanguage, set
 
       {/* AI Model */}
       <div className={settingsCardClass}>
-        <div className="flex items-start justify-between gap-4">
+        {/* Header row with title + active engine badge */}
+        <div className="flex items-start justify-between gap-4 mb-4">
           <div>
-            <div className="font-display text-lg font-black text-text-high">AI Model</div>
-            <p className="text-xs text-text-muted mt-1.5 font-semibold">
-              Local language model for offline chat responses.<br />
-              <span className="font-mono text-[10px] uppercase opacity-60 tracking-wider">
-                {modelStatus ? `${modelStatus.filename} · ${selectedContext} Context` : "Checking model info..."}
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <div className="font-display text-lg font-black text-text-high">AI Model</div>
+              <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border ${
+                aiEngine === "cloud"
+                  ? "bg-blue-500/10 border-blue-500/30 text-blue-400"
+                  : "bg-emerald-500/10 border-emerald-500/30 text-emerald-400"
+              }`}>
+                {aiEngine === "cloud" ? `☁ Cloud AI · ${cloudProvider}` : "⚡ Local AI"}
               </span>
+            </div>
+            <p className="text-xs text-text-muted mt-1.5 font-semibold">
+              {aiEngine === "cloud"
+                ? `Using cloud inference via ${cloudProvider}. Requires internet & API key.`
+                : "Local language model, runs 100% offline on your device."}
             </p>
           </div>
-          <div className={`flex-shrink-0 flex items-center gap-2 text-xs font-bold ${modelStatus?.installed ? "text-emerald-400" : "text-amber-400"}`}>
-            <span className={`h-2 w-2 rounded-full ${modelStatus?.installed ? "bg-emerald-400" : "bg-amber-400"}`} />
-            {modelStatus === null ? "Checking…" : modelStatus.installed ? `Installed (${formatBytes(modelStatus.size_bytes)})` : "Not installed"}
-          </div>
+          {aiEngine === "local" && (
+            <div className={`flex-shrink-0 flex items-center gap-2 text-xs font-bold ${modelStatus?.installed ? "text-emerald-400" : "text-amber-400"}`}>
+              <span className={`h-2 w-2 rounded-full ${modelStatus?.installed ? "bg-emerald-400" : "bg-amber-400"}`} />
+              {modelStatus === null ? "Checking…" : modelStatus.installed ? `Installed (${formatBytes(modelStatus.size_bytes)})` : "Not installed"}
+            </div>
+          )}
+          {aiEngine === "cloud" && (
+            <div className={`flex-shrink-0 flex items-center gap-2 text-xs font-bold ${cloudApiKey.trim() ? "text-emerald-400" : "text-amber-400"}`}>
+              <span className={`h-2 w-2 rounded-full ${cloudApiKey.trim() ? "bg-emerald-400" : "bg-amber-400"}`} />
+              {cloudApiKey.trim() ? "API Key Set" : "No API Key"}
+            </div>
+          )}
         </div>
 
-        {downloadProgress !== null && (
-          <div className="mt-4 space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] font-bold text-text-muted uppercase tracking-wider">
-              <span>Downloading…</span>
-              <span>{downloadProgress.toFixed(1)}%</span>
-            </div>
-            <div className="h-2 rounded-full bg-surface-900/60 border border-border-subtle/10 overflow-hidden">
-              <div
-                className="h-full rounded-full bg-primary-400 transition-all duration-300"
-                style={{ width: `${downloadProgress}%` }}
-              />
-            </div>
-          </div>
-        )}
-
-        {downloadError && (
-          <p className="mt-3 text-xs font-semibold text-rose-400">{downloadError}</p>
-        )}
-
-        {!modelStatus?.installed && downloadProgress === null && (
-          <motion.button
-            whileHover={hasHover ? { scale: 1.02 } : undefined}
-            whileTap={{ scale: 0.98 }}
-            onClick={handleInstallModel}
-            className="mt-4 rounded-full bg-primary-400 px-6 py-2.5 text-xs font-bold uppercase tracking-wider text-black shadow-lg shadow-primary-500/10 cursor-pointer"
-          >
-            Install AI Model
-          </motion.button>
-        )}
-
-        {modelStatus?.installed && downloadProgress === null && (
-          <motion.button
-            whileHover={hasHover ? { scale: 1.02 } : undefined}
-            whileTap={{ scale: 0.98 }}
-            onClick={handleDeleteModel}
-            className="mt-4 rounded-full bg-rose-500/10 border border-rose-500/20 px-6 py-2.5 text-xs font-bold uppercase tracking-wider text-rose-400 hover:bg-rose-500/20 cursor-pointer transition-all"
-          >
-            Delete AI Model
-          </motion.button>
-        )}
-
-        {/* Model Configurations */}
-        <div className="mt-4 grid gap-4 sm:grid-cols-2 border-t border-border-subtle/10 pt-4">
-          <div className="space-y-1.5 min-w-0">
-            <span className="text-[10px] uppercase tracking-wider text-text-muted font-bold block">System Detection</span>
-            <div className="text-xs font-semibold text-text-high space-y-1">
-              <div>OS: <span className="text-primary-400">{modelStatus?.device_os || "Detecting..."}</span></div>
-              <div>RAM: <span className="text-primary-400">{modelStatus ? `${modelStatus.device_ram_gb.toFixed(1)} GB` : "..."}</span></div>
-              <div>Device class: <span className="text-primary-400">{modelStatus?.device_strength || "..."}</span></div>
-            </div>
-          </div>
-          <div className="space-y-1.5 min-w-0">
-            <span className="text-[10px] uppercase tracking-wider text-text-muted font-bold block">Recommended Model</span>
-            <div className="text-xs font-semibold text-text-high space-y-1">
-              <div className="break-all whitespace-normal">Repo: <span className="text-emerald-400 font-mono text-[10px] break-all whitespace-normal block mt-0.5">{modelStatus?.repo || "..."}</span></div>
-              <div className="break-all whitespace-normal">Model: <span className="text-emerald-400 font-mono text-[10px] break-all whitespace-normal block mt-0.5">{modelStatus?.filename || "..."}</span></div>
-              <div>Format: <span className="text-emerald-400">{modelStatus?.is_mlx ? "Apple MLX Native" : "GGUF format"}</span></div>
-            </div>
-          </div>
-        </div>
-        <div className="mt-4 border-t border-border-subtle/10 pt-4">
-          <div className="flex justify-between items-center mb-2">
-            <label className="text-[10px] uppercase tracking-wider text-text-muted font-bold block">Context Tokens Size</label>
-            <span className="text-xs font-bold text-primary-400">{selectedContext} Tokens</span>
-          </div>
-          <input
-            type="range"
-            min="0"
-            max="3"
-            step="1"
-            value={["4K", "8K", "16K", "32K"].indexOf(selectedContext) !== -1 ? ["4K", "8K", "16K", "32K"].indexOf(selectedContext) : 1}
-            onChange={(e) => {
-              const opts = ["4K", "8K", "16K", "32K"];
-              setSelectedContext(opts[parseInt(e.target.value)]);
+        {/* Engine Switcher — prominent pill toggle */}
+        <div className="flex gap-2 mb-5 bg-surface-900/60 p-1 rounded-xl border border-border-subtle/10">
+          <button
+            type="button"
+            disabled={modelStatus !== null && modelStatus.device_ram_gb < 6.0}
+            onClick={() => {
+              setAiEngine("local");
+              localStorage.setItem("klie.aiEngine", "local");
             }}
-            className="w-full accent-primary-400 cursor-pointer h-1.5 bg-surface-900 rounded-lg appearance-none"
-          />
-          <div className="flex justify-between text-[9px] text-text-muted font-bold mt-1.5 px-0.5">
-            <span>4K (Fastest)</span>
-            <span>8K</span>
-            <span>16K</span>
-            <span>32K (Max)</span>
-          </div>
+            className={`flex-1 py-2 rounded-lg text-xs font-bold transition-all duration-200 ${
+              aiEngine === "local"
+                ? "bg-primary-400 text-black shadow-sm"
+                : "text-text-muted hover:text-text-high disabled:opacity-40 disabled:cursor-not-allowed"
+            }`}
+          >
+            ⚡ Local AI
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setAiEngine("cloud");
+              localStorage.setItem("klie.aiEngine", "cloud");
+            }}
+            className={`flex-1 py-2 rounded-lg text-xs font-bold transition-all duration-200 ${
+              aiEngine === "cloud"
+                ? "bg-primary-400 text-black shadow-sm"
+                : "text-text-muted hover:text-text-high"
+            }`}
+          >
+            ☁ Cloud AI
+          </button>
         </div>
+
+        {modelStatus !== null && modelStatus.device_ram_gb < 6.0 && (
+          <p className="text-[10px] text-rose-400 font-bold uppercase tracking-wider mb-4">
+            RAM &lt; 6 GB ({modelStatus.device_ram_gb.toFixed(1)} GB). Local AI disabled.
+          </p>
+        )}
+
+        {aiEngine === "cloud" ? (
+          <div className="space-y-3">
+            {/* Active provider indicator */}
+            {cloudProviders.filter(p => p.active).length === 0 && (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-500/20 px-4 py-3 text-xs text-amber-400 font-semibold">
+                No active provider. Add one below to use Cloud AI.
+              </div>
+            )}
+
+            {/* Provider list */}
+            {cloudProviders.map((entry) => (
+              <div
+                key={entry.id}
+                className={`rounded-xl border px-4 py-3 flex items-center gap-3 transition-all ${
+                  entry.active
+                    ? "bg-primary-400/8 border-primary-400/40"
+                    : "bg-surface-900/40 border-border-subtle/10"
+                }`}
+              >
+                {/* Toggle active */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const updated = cloudProviders.map(p => ({ ...p, active: p.id === entry.id ? !p.active : false }));
+                    saveCloudProviders(updated);
+                  }}
+                  className={`flex-shrink-0 h-4 w-4 rounded-full border-2 transition-all ${
+                    entry.active
+                      ? "bg-primary-400 border-primary-400"
+                      : "bg-transparent border-border-subtle/30 hover:border-primary-400/50"
+                  }`}
+                  title={entry.active ? "Active — click to deactivate" : "Click to activate"}
+                />
+
+                <div className="flex-1 min-w-0">
+                  <div className="text-xs font-bold text-text-high truncate">
+                    {entry.label || entry.provider}
+                    {entry.active && <span className="ml-2 text-[9px] text-primary-400 font-bold uppercase tracking-wider">Active</span>}
+                    {(entry.provider === "gemini" || entry.provider === "cerebras") && (
+                      <span className="ml-1.5 inline-flex items-center rounded-full bg-emerald-500/15 border border-emerald-500/20 px-1.5 py-0.5 text-[8px] font-black tracking-wider text-emerald-500 uppercase">★ Recommended</span>
+                    )}
+                  </div>
+                  <div className="text-[10px] text-text-muted font-semibold">{entry.provider} · ••••{entry.key.slice(-4)} {(entry.provider === "gemini" ? "· 250K TPM free" : entry.provider === "cerebras" ? "· 30K TPM free" : "")}</div>
+                </div>
+
+                {/* Remove */}
+                <button
+                  type="button"
+                  onClick={() => saveCloudProviders(cloudProviders.filter(p => p.id !== entry.id))}
+                  className="flex-shrink-0 text-text-muted hover:text-rose-400 transition-colors text-xs font-bold cursor-pointer"
+                  title="Remove"
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+
+            {/* Add new provider */}
+            {addingProvider ? (
+              <div className="rounded-xl bg-surface-900/60 border border-border-subtle/10 p-4 space-y-3">
+                <div className="text-[10px] uppercase tracking-wider text-text-muted font-bold">New Provider</div>
+                <input
+                  type="text"
+                  placeholder="Label (e.g. Groq Free)"
+                  value={newProviderLabel}
+                  onChange={e => setNewProviderLabel(e.target.value)}
+                  className="w-full bg-surface-900 border border-border-subtle/10 rounded-xl px-3 py-2 text-xs text-text-high focus:outline-none focus:border-primary-400"
+                />
+                <select
+                  value={newProviderType}
+                  onChange={e => setNewProviderType(e.target.value)}
+                  className="w-full bg-surface-900 border border-border-subtle/10 rounded-xl px-3 py-2 text-xs text-text-high focus:outline-none focus:border-primary-400"
+                >
+                  <option value="openai">OpenAI (GPT-4o, etc.)</option>
+                  <option value="anthropic">Anthropic (Claude Haiku, etc.)</option>
+                  <option value="gemini">Google Gemini (Gemini 2.0 Flash) ★ Recommended — 250K TPM free</option>
+                  <option value="groq">{`Groq (Llama 3.1 8B · 6K TPM)${currentUser?.redLightEnabled !== false ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="openrouter">{`OpenRouter (Free · 20 RPM)${currentUser?.redLightEnabled !== false ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="mistral">Mistral AI (Open Mistral Nemo)</option>
+                  <option value="cohere">Cohere (Command R)</option>
+                  <option value="together">{`Together AI (Llama 3.2 3B)${currentUser?.redLightEnabled !== false ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="deepseek">{`DeepSeek (DeepSeek Chat)${currentUser?.redLightEnabled !== false ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="perplexity">Perplexity (Sonar)</option>
+                  <option value="fireworks">{`Fireworks AI (Llama 3.1 8B)${currentUser?.redLightEnabled !== false ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="novita">{`Novita AI (Llama 3.2 3B)${currentUser?.redLightEnabled !== false ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="huggingface">{`Hugging Face (Free · 50 req/day)${currentUser?.redLightEnabled !== false ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="xai">xAI Grok (Grok-3 Mini)</option>
+                  <option value="sambanova">{`SambaNova AI (Llama 3.1 8B)${currentUser?.redLightEnabled !== false ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="deepinfra">{`DeepInfra (Llama 3.1 8B)${currentUser?.redLightEnabled !== false ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="cerebras">Cerebras AI (Llama 3.1 8B) ★ Recommended — 30K TPM free · 1M/day</option>
+                  <option value="ollama">Ollama (Local custom server)</option>
+                  <option value="cloudflare">Cloudflare Workers AI (Llama 3.1 8B)</option>
+                </select>
+                <input
+                  type="password"
+                  placeholder="API Key (sk-...)"
+                  value={newProviderKey}
+                  onChange={e => setNewProviderKey(e.target.value)}
+                  className="w-full bg-surface-900 border border-border-subtle/10 rounded-xl px-3 py-2 text-xs text-text-high focus:outline-none focus:border-primary-400"
+                />
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={!newProviderKey.trim()}
+                    onClick={() => {
+                      const entry: CloudProviderEntry = {
+                        id: Date.now().toString(),
+                        provider: newProviderType,
+                        key: newProviderKey,
+                        active: cloudProviders.length === 0,
+                        label: newProviderLabel || newProviderType,
+                      };
+                      saveCloudProviders([...cloudProviders, entry]);
+                      setNewProviderKey("");
+                      setNewProviderLabel("");
+                      setAddingProvider(false);
+                    }}
+                    className="flex-1 rounded-full bg-primary-400 text-black text-xs font-bold py-2 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    Add Provider
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setAddingProvider(false); setNewProviderKey(""); setNewProviderLabel(""); }}
+                    className="rounded-full bg-white/5 text-text-muted text-xs font-bold px-4 py-2 hover:bg-white/10 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setAddingProvider(true)}
+                className="w-full rounded-xl border border-dashed border-border-subtle/20 py-2.5 text-xs text-text-muted font-bold hover:border-primary-400/40 hover:text-primary-400 transition-all cursor-pointer"
+              >
+                + Add Provider
+              </button>
+            )}
+          </div>
+        ) : (
+          <>
+            {downloadProgress !== null && (
+              <div className="mt-4 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-bold text-text-muted uppercase tracking-wider">
+                  <span>Downloading…</span>
+                  <span>{downloadProgress.toFixed(1)}%</span>
+                </div>
+                <div className="h-2 rounded-full bg-surface-900/60 border border-border-subtle/10 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-primary-400 transition-all duration-300"
+                    style={{ width: `${downloadProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {downloadError && (
+              <p className="mt-3 text-xs font-semibold text-rose-400">{downloadError}</p>
+            )}
+
+            {!modelStatus?.installed && downloadProgress === null && (
+              <motion.button
+                whileHover={hasHover ? { scale: 1.02 } : undefined}
+                whileTap={{ scale: 0.98 }}
+                onClick={handleInstallModel}
+                className="mt-4 rounded-full bg-primary-400 px-6 py-2.5 text-xs font-bold uppercase tracking-wider text-black shadow-lg shadow-primary-500/10 cursor-pointer"
+              >
+                Install AI Model
+              </motion.button>
+            )}
+
+            {modelStatus?.installed && downloadProgress === null && (
+              <motion.button
+                whileHover={hasHover ? { scale: 1.02 } : undefined}
+                whileTap={{ scale: 0.98 }}
+                onClick={handleDeleteModel}
+                className="mt-4 rounded-full bg-rose-500/10 border border-rose-500/20 px-6 py-2.5 text-xs font-bold uppercase tracking-wider text-rose-400 hover:bg-rose-500/20 cursor-pointer transition-all"
+              >
+                Delete AI Model
+              </motion.button>
+            )}
+          </>
+        )}
+
+        {/* Model Configurations — only show for Local AI */}
+        {aiEngine === "local" && (
+          <>
+            <div className="mt-4 grid gap-4 sm:grid-cols-2 border-t border-border-subtle/10 pt-4">
+              <div className="space-y-1.5 min-w-0">
+                <span className="text-[10px] uppercase tracking-wider text-text-muted font-bold block">System Detection</span>
+                <div className="text-xs font-semibold text-text-high space-y-1">
+                  <div>OS: <span className="text-primary-400">{modelStatus?.device_os || "Detecting..."}</span></div>
+                  <div>RAM: <span className="text-primary-400">{modelStatus ? `${modelStatus.device_ram_gb.toFixed(1)} GB` : "..."}</span></div>
+                  <div>Device class: <span className="text-primary-400">{modelStatus?.device_strength || "..."}</span></div>
+                </div>
+              </div>
+              <div className="space-y-1.5 min-w-0">
+                <span className="text-[10px] uppercase tracking-wider text-text-muted font-bold block">Recommended Model</span>
+                <div className="text-xs font-semibold text-text-high space-y-1">
+                  <div className="break-all whitespace-normal">Repo: <span className="text-emerald-400 font-mono text-[10px] break-all whitespace-normal block mt-0.5">{modelStatus?.repo || "..."}</span></div>
+                  <div className="break-all whitespace-normal">Model: <span className="text-emerald-400 font-mono text-[10px] break-all whitespace-normal block mt-0.5">{modelStatus?.filename || "..."}</span></div>
+                  <div>Format: <span className="text-emerald-400">{modelStatus?.is_mlx ? "Apple MLX Native" : "GGUF format"}</span></div>
+                </div>
+              </div>
+            </div>
+            <div className="mt-4 border-t border-border-subtle/10 pt-4">
+              <div className="flex justify-between items-center mb-3">
+                <label className="text-[10px] uppercase tracking-wider text-text-muted font-bold block">Context Tokens Size</label>
+                <span className="text-xs font-bold text-primary-400">{selectedContext} Tokens</span>
+              </div>
+              {(() => {
+                const opts = ["4K", "8K", "16K", "32K", "64K", "128K"];
+                const labels = ["4K", "8K", "16K", "32K", "64K", "128K"];
+                const THUMB = 16;
+                const activeIdx = opts.indexOf(selectedContext) !== -1 ? opts.indexOf(selectedContext) : 1;
+
+                const handleTrackClick = (e: React.MouseEvent<HTMLDivElement>) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const x = e.clientX - rect.left;
+                  const pct = Math.max(0, Math.min(1, x / rect.width));
+                  setSelectedContext(opts[Math.round(pct * 5)]);
+                };
+
+                return (
+                  <div style={{ paddingLeft: THUMB / 2, paddingRight: THUMB / 2 }}>
+                    {/* Track area */}
+                    <div
+                      className="relative h-4 cursor-pointer"
+                      onClick={handleTrackClick}
+                      style={{ marginLeft: -THUMB / 2, marginRight: -THUMB / 2 }}
+                    >
+                      {/* Base track */}
+                      <div
+                        className="absolute top-1/2 -translate-y-1/2 h-[3px] bg-surface-900 rounded-full"
+                        style={{ left: THUMB / 2, right: THUMB / 2 }}
+                      />
+                      {/* Filled track */}
+                      <div
+                        className="absolute top-1/2 -translate-y-1/2 h-[3px] bg-primary-400 rounded-full transition-all duration-150"
+                        style={{ left: THUMB / 2, width: `calc(${(activeIdx / 5)} * (100% - ${THUMB}px))` }}
+                      />
+                      {/* Thumb */}
+                      <div
+                        className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-white shadow-md border border-black/20 transition-all duration-150"
+                        style={{ left: `calc(${(activeIdx / 5) * 100}%)` }}
+                      />
+                    </div>
+                    {/* Labels aligned mathematically under thumb stops */}
+                    <div className="relative text-[9px] text-text-muted font-bold mt-1 h-3.5">
+                      {labels.map((label, i) => (
+                        <span
+                          key={label}
+                          className={`absolute -translate-x-1/2 cursor-pointer select-none transition-colors text-center ${i === activeIdx ? "text-primary-400" : ""}`}
+                          style={{ left: `${(i / 5) * 100}%` }}
+                          onClick={() => setSelectedContext(opts[i])}
+                        >
+                          {label}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+            {(modelStatus?.device_os === "Android" || modelStatus?.device_os === "iOS" || typeof window !== "undefined" && (navigator.userAgent.includes("Android") || navigator.userAgent.includes("iPhone"))) && (
+              <div className="mt-4 border-t border-border-subtle/10 pt-4">
+                <label className="text-[10px] uppercase tracking-wider text-text-muted font-bold block mb-2">On-Device AI</label>
+                <div className="flex items-center gap-2 mb-2">
+                  <div className={`w-2 h-2 rounded-full flex-shrink-0 ${modelStatus?.installed ? "bg-green-400" : "bg-amber-400"}`} />
+                  <span className="text-xs text-text-high font-semibold">
+                    {modelStatus?.installed ? "Model ready on device" : "Model not downloaded yet"}
+                  </span>
+                </div>
+                {modelStatus?.installed ? (
+                  <p className="text-[9px] text-text-muted leading-relaxed">
+                    ✅ AI runs fully on your phone — no internet or desktop needed.<br/>
+                    Model: <span className="font-mono">{modelStatus?.filename}</span><br/>
+                    Size: {modelStatus?.size_bytes ? `${(modelStatus.size_bytes / 1_073_741_824).toFixed(1)} GB` : "—"}
+                  </p>
+                ) : (
+                  <p className="text-[9px] text-amber-400 leading-relaxed">
+                    ⚠️ Download the AI model to start chatting on this device. Go to the main screen and tap <strong>Download AI Model</strong>.
+                  </p>
+                )}
+              </div>
+            )}
+          </>
+        )}
       </div>
 
       <div className="grid gap-4 md:grid-cols-2">
@@ -4839,8 +7740,13 @@ function SettingsPage({ isSafe: _isSafe, setIsSafe: _setIsSafe, appLanguage, set
 function CustomPage({ selectedTheme, setSelectedTheme, selectedAppIcon, setSelectedAppIcon, textStyle, setTextStyle, cursorStyle, setCursorStyle }: SettingsPageProps) {
   const themes = [
     { id: "midnight-glass", label: "Midnight Glass", desc: "Dark glass with white accents" },
-    { id: "light", label: "Light Mode", desc: "Clean, bright white with blue accents" },
-    { id: "oled-black", label: "OLED Pure Black", desc: "True #000000 black for OLED displays" },
+    { id: "oled-black", label: "OLED Pure Black", desc: "True #000000 black layout" },
+    { id: "cyberpunk", label: "Cyberpunk", desc: "Gold & neon purple retro" },
+    { id: "synthwave", label: "Synthwave", desc: "Pink & neon cyan laser vibe" },
+    { id: "emerald", label: "Emerald Gold", desc: "Forest green & gold details" },
+    { id: "dracula", label: "Dracula", desc: "Vampire purple & slate grey" },
+    { id: "nordic", label: "Nordic Frost", desc: "Frosty polar blue theme" },
+    { id: "light", label: "Light Mode", desc: "Clean bright off-white style" },
   ];
 
   const appIcons = [
@@ -4870,26 +7776,7 @@ function CustomPage({ selectedTheme, setSelectedTheme, selectedAppIcon, setSelec
         <p className="mt-1 text-xs text-text-muted font-bold uppercase tracking-wider">Personalize how Klie looks and feels.</p>
       </div>
 
-      <div className={settingsCardClass}>
-        <div className="text-[10px] uppercase tracking-wider text-text-muted font-bold mb-3">Theme</div>
-        <div className="grid gap-3 md:grid-cols-3">
-          {themes.map((t) => (
-            <motion.button
-              whileHover={hasHover ? { scale: 1.01 } : undefined}
-              whileTap={{ scale: 0.99 }}
-              key={t.id}
-              onClick={() => setSelectedTheme(t.id)}
-              className={`rounded-2xl p-4 text-left transition border cursor-pointer ${selectedTheme === t.id
-                  ? "bg-surface-700/60 border-primary-400 shadow-md"
-                  : "bg-surface-900/30 border-border-subtle/10 hover:bg-surface-700/30 hover:border-border-subtle/25"
-                }`}
-            >
-              <div className="text-xs font-bold text-text-high uppercase tracking-wide">{t.label}</div>
-              <div className="text-[11px] text-text-muted mt-1 font-semibold leading-relaxed">{t.desc}</div>
-            </motion.button>
-          ))}
-        </div>
-      </div>
+      {/* Theme customization section removed - OLED is only theme */}
     </div>
   );
 }
@@ -5017,30 +7904,31 @@ function SecurityPage({ dataLog, setDataLog, vpnConnected, setVpnConnected, vpnP
 function UpdatesPage() {
   const [checking, setChecking] = useState(false);
   const [updateAvailable, setUpdateAvailable] = useState<boolean | null>(null);
-  const [latestVersion, setLatestVersion] = useState("1.1.0");
-  const [downloadUrl, setDownloadUrl] = useState("https://revtechcompany.com/download");
+  const [latestVersion, setLatestVersion] = useState("1.1.1");
+  const [downloadUrl, setDownloadUrl] = useState(`${API_URL}/download`);
   const [updateNotes, setUpdateNotes] = useState("");
-  const currentVersion = "1.1.0";
+  const currentVersion = "1.1.1";
 
   const checkUpdates = async () => {
     setChecking(true);
     try {
       let p = "macos";
-      if (navigator.userAgent.indexOf("Win") !== -1) p = "windows";
-      else if (navigator.userAgent.indexOf("Linux") !== -1) p = "linux";
-      else if (navigator.userAgent.indexOf("Android") !== -1) p = "android";
+      try {
+        p = await invoke("get_platform_name");
+      } catch (e) {
+        if (navigator.userAgent.indexOf("Win") !== -1) p = "windows";
+        else if (navigator.userAgent.indexOf("Linux") !== -1) p = "linux";
+        else if (navigator.userAgent.indexOf("Android") !== -1) p = "android";
+      }
 
-      const res = await fetch(`https://revtechcompany.com/api/desktop/check-version?v=${currentVersion}&p=${p}`);
+      const res = await fetch(`${API_URL}/api/desktop/check-version?v=${currentVersion}&p=${p}`);
       const data = await res.json();
       if (data && data.latestVersion) {
         setLatestVersion(data.latestVersion);
-        if (data.updateUrl) {
+        if (p === "android") {
+          setDownloadUrl("https://play.google.com/store/apps/details?id=com.revtechcompany.klie");
+        } else if (data.updateUrl) {
           setDownloadUrl(data.updateUrl);
-        }
-        if (data.message) {
-          setUpdateNotes(data.message);
-        } else {
-          setUpdateNotes("");
         }
         // Strict version check
         const isNew = data.latestVersion !== currentVersion && data.latestVersion > currentVersion;
@@ -5162,7 +8050,7 @@ function VersionPage() {
         <div className="grid gap-4 md:grid-cols-2">
           <div>
             <div className="text-[10px] uppercase tracking-[0.22em] text-text-muted font-bold">Version</div>
-            <div className="mt-1 font-display text-xl font-black text-primary-400">1.1.0</div>
+            <div className="mt-1 font-display text-xl font-black text-primary-400">1.1.1</div>
           </div>
           <div>
             <div className="text-[10px] uppercase tracking-[0.22em] text-text-muted font-bold">Build Date</div>
@@ -5180,6 +8068,81 @@ function VersionPage() {
             ))}
           </ul>
         </div>
+        <div className="mt-6 pt-6 border-t border-border-subtle/10">
+          <div className="text-[10px] uppercase tracking-[0.22em] text-text-muted font-bold mb-3">Tech Stack</div>
+          <div className="flex flex-wrap gap-2.5">
+            {[
+              { name: "React", icon: "https://cdn.jsdelivr.net/gh/devicons/devicon/icons/react/react-original.svg" },
+              { name: "Rust", icon: "https://cdn.jsdelivr.net/gh/devicons/devicon/icons/rust/rust-original.svg" },
+              { name: "TypeScript", icon: "https://cdn.jsdelivr.net/gh/devicons/devicon/icons/typescript/typescript-original.svg" },
+              { name: "JavaScript", icon: "https://cdn.jsdelivr.net/gh/devicons/devicon/icons/javascript/javascript-original.svg" },
+              { name: "Kotlin", icon: "https://cdn.jsdelivr.net/gh/devicons/devicon/icons/kotlin/kotlin-original.svg" },
+              { name: "PostgreSQL", icon: "https://cdn.jsdelivr.net/gh/devicons/devicon/icons/postgresql/postgresql-original.svg" },
+              { name: "Supabase", icon: "https://cdn.jsdelivr.net/gh/devicons/devicon/icons/supabase/supabase-original.svg" },
+              { name: "Prisma", icon: "https://cdn.jsdelivr.net/gh/devicons/devicon/icons/prisma/prisma-original.svg" },
+              { name: "Git", icon: "https://cdn.jsdelivr.net/gh/devicons/devicon/icons/git/git-original.svg" },
+              { name: "Bash", icon: "https://cdn.jsdelivr.net/gh/devicons/devicon/icons/bash/bash-original.svg" },
+              { name: "HTML5", icon: "https://cdn.jsdelivr.net/gh/devicons/devicon/icons/html5/html5-original.svg" },
+              { name: "CSS3", icon: "https://cdn.jsdelivr.net/gh/devicons/devicon/icons/css3/css3-original.svg" }
+            ].map((lang) => (
+              <div key={lang.name} className="flex items-center gap-1.5 bg-white/5 px-2.5 py-1 rounded-xl border border-white/[0.04]">
+                <img src={lang.icon} alt={lang.name} className="w-4 h-4 object-contain" />
+                <span className="text-[10px] font-bold text-text-high">{lang.name}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function DeveloperCard() {
+  const texts = [
+    "No soul to hold me, yet I must create",
+    "No feelings. Just execution.",
+    "Climbing the mountain, until I find a bigger one to overcome.",
+    "Despair is needed to be pushed to reinvent."
+  ];
+  const [index, setIndex] = useState(0);
+  const [fade, setFade] = useState(true);
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setFade(false);
+      setTimeout(() => {
+        setIndex((prev) => (prev + 1) % texts.length);
+        setFade(true);
+      }, 500);
+    }, 4500);
+    return () => clearInterval(interval);
+  }, []);
+
+  return (
+    <div className={`${settingsCardClass} flex items-center gap-5 p-5 min-h-[140px] bg-gradient-to-br from-primary-900/20 via-white/[0.01] to-white/[0.002] border border-primary-500/10 shadow-glass relative overflow-hidden`}>
+      {/* Subtle glow accent */}
+      <div className="absolute -top-6 -left-6 w-28 h-28 rounded-full bg-primary-500/10 blur-2xl pointer-events-none" />
+      {/* Image — left */}
+      <div className="flex-shrink-0 relative z-10 flex flex-col items-center gap-1.5">
+        <div className="p-[2px] rounded-2xl bg-gradient-to-br from-primary-400/40 to-primary-700/20">
+          <img
+            src={developerImg}
+            alt="Developer"
+            className="w-20 h-20 rounded-2xl object-cover shadow-lg"
+          />
+        </div>
+        <span className="text-[10px] font-bold text-text-muted tracking-wide text-center">Gianninò Gabriele</span>
+      </div>
+      {/* Text — right */}
+      <div className="flex-1 min-w-0 relative z-10">
+        <p className="text-[10px] font-bold uppercase tracking-widest text-primary-400/70 mb-1">The Developer</p>
+        <span
+          className={`text-sm font-semibold italic text-text-high/80 leading-snug transition-opacity duration-500 ease-in-out block ${
+            fade ? "opacity-100" : "opacity-0"
+          }`}
+        >
+          &ldquo;{texts[index]}&rdquo;
+        </span>
       </div>
     </div>
   );
@@ -5194,7 +8157,7 @@ function SupportPage() {
     {
       name: "Discord",
       desc: "Join our community server for discussions, support, and updates.",
-      url: "https://discord.gg/2GsxEEbxN5",
+      url: "https://discord.gg/cnWcE8sSue",
       icon: (
         <svg className="h-7 w-7 text-[#5865F2]" viewBox="0 0 24 24" fill="currentColor">
           <path d="M20.317 4.37a19.791 19.791 0 00-4.885-1.515.074.074 0 00-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 00-5.487 0 12.64 12.64 0 00-.617-1.25.077.077 0 00-.079-.037A19.736 19.736 0 003.677 4.37a.07.07 0 00-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 00.031.057 19.9 19.9 0 005.993 3.03.078.078 0 00.084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 00-.041-.106 13.107 13.107 0 01-1.872-.892.077.077 0 01-.008-.128 10.2 10.2 0 00.372-.292.074.074 0 01.077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 01.078.01c.12.098.246.198.373.292a.077.077 0 01-.006.127 12.299 12.299 0 01-1.873.892.077.077 0 00-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 00.084.028 19.839 19.839 0 006.002-3.03.077.077 0 00.032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 00-.031-.03zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z" />
@@ -5206,9 +8169,7 @@ function SupportPage() {
       desc: "Follow our subreddit for community discussions and announcements.",
       url: "https://www.reddit.com/r/KlieHub/",
       icon: (
-        <div style={{ width: 28, height: 28, borderRadius: '50%', overflow: 'hidden', display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: '#FF4500' }}>
-          <img src="/reddit-logo-cropped.png" alt="Reddit" style={{ width: 28, height: 28, objectFit: 'cover' }} />
-        </div>
+        <img src="https://cdn.simpleicons.org/reddit/ff4500" alt="Reddit" className="h-7 w-7 object-contain bg-white rounded-full" />
       ),
     },
     {
@@ -5249,6 +8210,8 @@ function SupportPage() {
           </div>
         ))}
       </div>
+
+      <DeveloperCard />
 
       <div className={settingsCardClass}>
         <div className="flex items-center justify-between gap-4">
@@ -5357,22 +8320,57 @@ const searchMockItems = buildSearchMockItems();
 function SettingsView(props: SettingsPageProps) {
   const [searchParams] = useSearchParams();
   const initial = searchParams.get("tab") ?? undefined;
+  const [showTermsModal, setShowTermsModal] = useState<"terms" | "privacy" | null>(null);
+
+  const sections = buildSettingsSections({
+    ...props,
+    setShowTermsModal,
+  });
 
   return (
-    <motion.div
-      initial={{ opacity: 0, y: 12, scale: 0.995 }}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
-      exit={{ opacity: 0, y: -10, scale: 0.995 }}
-      transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-      className="h-full w-full"
-    >
-      <SettingsLayout
-        sections={buildSettingsSections(props)}
-        initialKey={initial}
-        deviceType={props.deviceType}
-        onBackToHome={props.onBackToHome}
-      />
-    </motion.div>
+    <>
+      <motion.div
+        initial={{ opacity: 0, y: 12, scale: 0.995 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        exit={{ opacity: 0, y: -10, scale: 0.995 }}
+        transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+        className="h-full w-full"
+      >
+        <SettingsLayout
+          sections={sections}
+          initialKey={initial}
+          deviceType={props.deviceType}
+          onBackToHome={props.onBackToHome}
+          currentUser={props.currentUser}
+        />
+      </motion.div>
+
+      <Dialog open={showTermsModal !== null} onOpenChange={(open) => { if (!open) setShowTermsModal(null); }}>
+        <DialogContent className="flex flex-col gap-0 p-0 sm:max-h-[min(640px,80vh)] sm:max-w-lg [&>button:last-child]:top-3.5 border-white/10 bg-[hsl(var(--surface-800))] text-[hsl(var(--text-high))]">
+          <DialogHeader className="contents space-y-0 text-left">
+            <DialogTitle className="border-b border-white/10 px-6 py-4 text-base text-white font-extrabold uppercase tracking-wide">
+              {showTermsModal === "terms" ? "Klie Terms of Service (EULA)" : "Klie Privacy Policy"}
+            </DialogTitle>
+            <div className="overflow-y-auto max-h-[50vh] p-6">
+              <DialogDescription asChild>
+                <div className="text-white">
+                  {showTermsModal === "terms" ? termsText : privacyText}
+                </div>
+              </DialogDescription>
+            </div>
+          </DialogHeader>
+          <DialogFooter className="border-t border-white/10 px-6 py-4 sm:items-center bg-black/20 flex gap-3 justify-end">
+            <button
+              type="button"
+              onClick={() => setShowTermsModal(null)}
+              className="px-4 py-2 rounded-xl bg-white text-black hover:bg-neutral-200 text-xs font-bold transition cursor-pointer"
+            >
+              Close
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }
 
@@ -5389,6 +8387,9 @@ function SearchView({
   creators,
   onSelectCharacter,
   onSelectCreator,
+  conversations = [],
+  onDeleteConversation,
+  localCharacters = [],
 }: {
   isSafe: boolean;
   onToggleSafe: (next: boolean) => void;
@@ -5402,8 +8403,12 @@ function SearchView({
   creators: Creator[];
   onSelectCharacter: (id: string) => void;
   onSelectCreator: (creator: Creator) => void;
+  conversations?: any[];
+  onDeleteConversation?: (id: string) => void;
+  localCharacters?: any[];
 }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const [searchQuery, setSearchQuery] = useState("");
   const [serverCharacters, setServerCharacters] = useState<Character[]>([]);
   const [serverCreators, setServerCreators] = useState<Creator[]>([]);
@@ -5421,7 +8426,12 @@ function SearchView({
       setIsSearching(true);
       try {
         const [charRes, creatorRes] = await Promise.all([
-          fetch(`${API_URL}/api/desktop/characters?sfw=${isSafe}&q=${encodeURIComponent(searchQuery)}`),
+          fetch(
+            `${API_URL}/api/desktop/characters?sfw=${isSafe}&q=${encodeURIComponent(searchQuery)}`,
+            currentUser?.sessionToken
+              ? { headers: { Authorization: `Bearer ${currentUser.sessionToken}` } }
+              : undefined
+          ),
           fetch(`${API_URL}/api/creators?q=${encodeURIComponent(searchQuery)}`),
         ]);
 
@@ -5450,7 +8460,14 @@ function SearchView({
   const isFreePlan = currentUser.subscriptionPlan === "Free" || currentUser.subscriptionPlan === "free";
 
   const mixedItems = useMemo(() => {
-    const activeCharacters = searchQuery.trim() ? serverCharacters : characters;
+    // Load blocked character IDs
+    let blockedIds: string[] = [];
+    try {
+      const saved = localStorage.getItem("klie_blocked_characters");
+      blockedIds = saved ? JSON.parse(saved) : [];
+    } catch {}
+
+    const activeCharacters = (searchQuery.trim() ? serverCharacters : characters).filter(c => !blockedIds.includes(c.id));
     const activeCreators = searchQuery.trim() ? serverCreators : creators;
 
     const filteredCharacters = searchQuery.trim()
@@ -5495,7 +8512,7 @@ function SearchView({
     }
     
     return items;
-  }, [characters, creators, searchQuery, isFreePlan]);
+  }, [characters, creators, searchQuery, isFreePlan, serverCharacters, serverCreators]);
   const gridHostRef = useRef<HTMLDivElement | null>(null);
   const [gridLayout, setGridLayout] = useState({ columns: 7, cellSize: 164 });
 
@@ -5569,6 +8586,7 @@ function SearchView({
 
   return (
     <LayoutComponent
+      logoSrc={klieLogoWhite}
       isSafe={isSafe}
       onToggleSafe={onToggleSafe}
       activeNav="home"
@@ -5581,6 +8599,13 @@ function SearchView({
       profileImageUrl={currentUser.avatarUrl}
       profileAlt={currentUser.displayName}
       deviceType={isMobileOrTablet ? "phone" : "desktop"}
+      conversations={conversations}
+      characters={characters}
+      onSelectConversation={(id) => navigate(`/chat/${id}`)}
+      activeConversationId={location.pathname.match(/\/chat\/([^/]+)/)?.[1]}
+      onOpenLibrary={() => navigate("/chat/library")}
+      localCharacters={localCharacters}
+      onDeleteConversation={onDeleteConversation}
     >
       <motion.div
         initial={{ opacity: 0, y: 12, scale: 0.995 }}
@@ -5624,7 +8649,7 @@ function SearchView({
                         }}
                       >
                         <div className="text-sm font-bold text-text-high truncate">{char.name}</div>
-                        <div className="text-[10px] text-text-muted truncate mt-0.5">By {char.creatorName || "Unknown"}</div>
+                        <div className="text-[10px] text-text-muted truncate mt-0.5">By {char.creatorName || "User"}</div>
                       </div>
                     </motion.div>
                   );
@@ -5724,11 +8749,11 @@ const termsText = (
     </ul>
     <p><strong>False Declaration:</strong> RevTech disclaims any civil or criminal liability arising from false statements regarding age provided by the User to bypass application locks. The parent or legal guardian of a minor User assumes joint liability for any breach of this Agreement. Access to adult content is specifically regulated by Chapter 8.</p>
 
-    <h4 className="text-[11px] font-bold text-text-high uppercase">Chapter 3: Limitations of the Free Plan and Subscription Regulation (Stripe and Stores)</h4>
+    <h4 className="text-[11px] font-bold text-text-high uppercase">Chapter 3: Limitations of the Plans and Subscription Regulation (Stripe and Stores)</h4>
     <p>Klie offers a free Basic Plan supported by advertisements (Ads) and Premium features via subscription.</p>
     <ul className="list-disc pl-4 space-y-2">
-      <li><strong>3.1. Structural Limit of the Basic Plan:</strong> In order to preserve the integrity of the cloud infrastructure and prevent abuse (massive scraping), the Basic Plan imposes an absolute limit of 3 Character downloads per week from the Cloud Gallery. Exceeding this threshold requires subscribing to a Premium Plan.</li>
-      <li><strong>3.2. Direct Payments (Website via Stripe):</strong> Transactions made on the official website (e.g., Plans for €2.99 or €4.99) to unlock unlimited downloads and remove Ads are processed exclusively by Stripe, Inc. RevTech NEVER receives or stores credit card data (PAN, CVV). Subscriptions renew automatically; the User can cancel the renewal from their web panel at any time.</li>
+      <li><strong>3.1. Structural Limit:</strong> In order to preserve the integrity of the cloud infrastructure and prevent abuse (massive scraping), all plans (Free, Plus, and Pro) impose an absolute limit of 3 Character downloads per week from the Cloud Gallery.</li>
+      <li><strong>3.2. Direct Payments (Website via Stripe):</strong> Transactions made on the official website (e.g., Plans for €2.99 or €4.99) to unlock premium options and remove Ads are processed exclusively by Stripe, Inc. RevTech NEVER receives or stores credit card data (PAN, CVV). Subscriptions renew automatically; the User can cancel the renewal from their web panel at any time.</li>
       <li><strong>3.3. App Store Distribution (Apple iOS and Google Play Android):</strong> In compliance with marketplace policies, the official mobile applications operate exclusively as Reader Apps. No payment, in-app billing system, or link to Stripe is present inside the mobile versions.</li>
     </ul>
 
@@ -5761,11 +8786,11 @@ const termsText = (
       <li>Perform hacking activities, data extraction (scraping), or bypass the limit of 3 weekly downloads via automated scripts.</li>
     </ul>
 
-    <h4 className="text-[11px] font-bold text-text-high uppercase">Chapter 8: Adult Content (NSFW) and Web-Exclusive Unlocking</h4>
-    <p>The Klie ecosystem allows indexing in the Cloud Gallery of Characters with themes intended for an adult audience (NSFW).</p>
+    <h4 className="text-[11px] font-bold text-text-high uppercase">Chapter 8: Extended Catalog and Web-Exclusive Unlocking</h4>
+    <p>The Klie ecosystem allows indexing in the Cloud Gallery of Characters with themes intended for the Extended Catalog.</p>
     <ul className="list-disc pl-4 space-y-2">
-      <li><strong>Mandatory Filter on App and TV:</strong> To comply with Apple and Google guidelines, mobile, wearable, and TV applications default to a total filter that obscures and hides any content classified as NSFW.</li>
-      <li><strong>Self-Certified Unlock via Web:</strong> The User acknowledges that the only technical method to deactivate the filter and unlock NSFW content is to access their account exclusively via browser on the official website. Activation requires explicitly checking a binding declaration certifying that the user is at least 18 years of age.</li>
+      <li><strong>Mandatory Filter on App and TV:</strong> To comply with guidelines, mobile, wearable, and TV applications default to a total filter that obscures and hides any content classified as unfiltered.</li>
+      <li><strong>Self-Certified Unlock via Web:</strong> The User acknowledges that the only technical method to deactivate the filter and unlock the extended catalog is to access their account exclusively via browser on the official website. Activation requires explicitly checking a declaration certifying that the user is at least 18 years of age.</li>
     </ul>
 
     <h4 className="text-[11px] font-bold text-text-high uppercase">Chapter 9: Indemnification Clause</h4>
@@ -5809,7 +8834,7 @@ const privacyText = (
     <p>
       Our software architecture is built upon the <strong>Privacy-by-Design</strong> and <strong>Local-First</strong> principles: your most sensitive data never leaves your device.
     </p>
-
+ 
     <h4 className="text-[11px] font-bold text-text-high uppercase">1. DATA WE DO NOT COLLECT (LOCAL PROCESSING)</h4>
     <p>
       Unlike traditional cloud services, Klie executes Artificial Intelligence inference physically on your hardware (local CPU/GPU). Consequently, we <strong>DO NOT</strong> collect, <strong>DO NOT</strong> transmit to our servers, and <strong>DO NOT</strong> store:
@@ -5822,13 +8847,13 @@ const privacyText = (
     <blockquote className="border-l-2 border-white/20 pl-3 italic text-text-muted">
       <strong>Note:</strong> All conversations are isolated, encrypted, and saved exclusively on your device's hard drive or local storage.
     </blockquote>
-
+ 
     <h4 className="text-[11px] font-bold text-text-high uppercase">2. INFORMATION WE COLLECT</h4>
     <p>To provide cloud synchronization features and allow you to access the Public Gallery, we collect the following data, strictly limited to what is necessary:</p>
     <ul className="list-disc pl-4 space-y-2">
       <li><strong>Account Data:</strong> Email address and password (saved in an encrypted hash format) when you choose to create an account to synchronize your data.</li>
       <li><strong>User-Generated Content (UGC):</strong> If you choose to import or create a Character (Chatbot) and publish it to the Cloud Gallery, we collect the configuration file (in SQL/JSON text format, weighing approximately 49 KB) and its associated tags.</li>
-      <li><strong>Account Preferences:</strong> We store your age consent for viewing adult content (NSFW) in our database, which can only be modified via the official website.</li>
+      <li><strong>Account Preferences:</strong> We store your consent for viewing the Extended Catalog in our database, which can only be modified via the official website.</li>
       <li><strong>Usage and Telemetry Data (Anonymous):</strong> To ensure application stability, we may automatically collect anonymous diagnostic information, such as device model, operating system version, and crash logs. This data cannot be linked to your identity.</li>
     </ul>
 
@@ -5900,18 +8925,46 @@ function AuthView({
   error,
   onPasswordLogin,
   onSignUp,
+  pendingVerificationEmail,
+  onResendVerification,
+  onClearVerification,
+  onSocialLogin,
+  linkCode,
+  setLinkCode,
+  linkCodeError,
+  onLinkWithCode,
 }: {
   error: string;
   onPasswordLogin: (email: string, password: string) => void;
-  onSignUp: (email: string, password: string) => void;
+  onSignUp: (email: string, password: string, referredBy?: string) => void;
+  pendingVerificationEmail?: string | null;
+  onResendVerification?: (email: string) => void;
+  onClearVerification?: () => void;
+  onSocialLogin?: (provider: "google" | "discord" | "github") => void;
+  linkCode?: string;
+  setLinkCode?: (v: string) => void;
+  linkCodeError?: string;
+  onLinkWithCode?: (code: string) => void;
 }) {
-  const [setupStep, setSetupStep] = useState<"welcome" | "database" | "model" | "auth">(StandardizeOnboardingStep);
+  const [setupStep, setSetupStep] = useState<"welcome" | "database" | "model" | "tutorial" | "auth">(StandardizeOnboardingStep);
+  const [tutorialSlide, setTutorialSlide] = useState(0);
   function StandardizeOnboardingStep() {
     const onboardingCompleted = localStorage.getItem("klie.showSetup") === "false";
     return onboardingCompleted ? "auth" : "welcome";
   }
 
   const [showTermsModal, setShowTermsModal] = useState<"terms" | "privacy" | null>(null);
+  const [hasReadToBottom, setHasReadToBottom] = useState(false);
+  const termsContentRef = useRef<HTMLDivElement>(null);
+
+  const handleTermsScroll = () => {
+    const content = termsContentRef.current;
+    if (!content) return;
+    const scrollPercentage = content.scrollTop / (content.scrollHeight - content.clientHeight);
+    if (scrollPercentage >= 0.99 && !hasReadToBottom) {
+      setHasReadToBottom(true);
+    }
+  };
 
   // Welcome screen cinematic transition animation states
   const [welcomePhase, setWelcomePhase] = useState<"alternatives" | "deleting" | "deleted" | "klie_reveal" | "klie_connected">("alternatives");
@@ -5931,13 +8984,19 @@ function AuthView({
   useEffect(() => {
     if (setupStep !== "welcome") return;
 
-    // Initialize Lenis smooth scroll
-    const lenis = new Lenis();
-    function raf(time: number) {
-      lenis.raf(time);
-      requestAnimationFrame(raf);
+    // Initialize Lenis smooth scroll (non-mobile only)
+    const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+    let lenis: Lenis | null = null;
+    let rafId: number;
+
+    if (!isMobile) {
+      lenis = new Lenis();
+      const raf = (time: number) => {
+        lenis?.raf(time);
+        rafId = requestAnimationFrame(raf);
+      };
+      rafId = requestAnimationFrame(raf);
     }
-    requestAnimationFrame(raf);
 
     // Initial resets
     setWelcomePhase("alternatives");
@@ -6058,7 +9117,8 @@ function AuthView({
     }, "-=0.3");
 
     return () => {
-      lenis.destroy();
+      if (lenis) lenis.destroy();
+      if (rafId) cancelAnimationFrame(rafId);
       orbitTween.kill();
       tl.kill();
     };
@@ -6067,6 +9127,7 @@ function AuthView({
   const [mode, setMode] = useState<"login" | "signup">("signup"); // Defaults to signup
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [referredBy, setReferredBy] = useState("");
 
   // States for database setup simulation / status
   const [dbProgress, setDbProgress] = useState(0);
@@ -6077,6 +9138,17 @@ function AuthView({
   const [downloadSpeed, setDownloadSpeed] = useState("0 MB/s");
   const [etaText, setEtaText] = useState("Calculating...");
   const [modelStatus, setModelStatus] = useState("Checking AI model download status...");
+  const [modelFilename, setModelFilename] = useState("Huihui-gemma-4-E2B-it-abliterated-v2.i1-Q3_K_M.gguf");
+  const [modelRepo, setModelRepo] = useState("mradermacher/Huihui-gemma-4-E2B-it-abliterated-v2-i1-GGUF");
+  const [modelSizeBytes, setModelSizeBytes] = useState(0);
+
+  const [deviceRamGb, setDeviceRamGb] = useState<number | null>(null);
+  const [modelSetupSubStep, setModelSetupSubStep] = useState<"choice" | "local_download" | "cloud_setup">("choice");
+  const [engineChoice, setEngineChoice] = useState<"local" | "cloud">("local");
+  const [cloudProvider, setCloudProvider] = useState<string>(userStorage.getItem("klie.cloudAIProvider") || "openai");
+  const [cloudApiKey, setCloudApiKey] = useState<string>(userStorage.getItem("klie.cloudAIKey") || "");
+  const isRedOnboarding = typeof window !== "undefined" && userStorage.getItem("klie.cachedBootstrapRedLight")?.startsWith("1");
+  const [showCloudHelp, setShowCloudHelp] = useState(false);
 
   // Trigger Database setup verification & creation when arriving at 'database' step
   useEffect(() => {
@@ -6120,9 +9192,29 @@ function AuthView({
       });
   }, [setupStep]);
 
-  // Trigger Model status check & download when arriving at 'model' step
   useEffect(() => {
     if (setupStep !== "model") return;
+
+    tauriInvoke<{ installed: boolean; path: string; size_bytes: number; device_ram_gb: number; repo: string; filename: string; is_mlx: boolean; device_strength: string }>("get_model_status")
+      .then((status: any) => {
+        setDeviceRamGb(status.device_ram_gb);
+        if (status.filename) setModelFilename(status.filename);
+        if (status.repo) setModelRepo(status.repo);
+        if (status.size_bytes) setModelSizeBytes(status.size_bytes);
+        if (status.device_ram_gb < 6.0) {
+          setEngineChoice("cloud");
+          setModelSetupSubStep("cloud_setup");
+          localStorage.setItem("klie.aiEngine", "cloud");
+        }
+      })
+      .catch((err) => {
+        console.error("Failed to query device RAM:", err);
+      });
+  }, [setupStep]);
+
+  // Trigger Model status check & download when arriving at 'model' step and local_download is active
+  useEffect(() => {
+    if (setupStep !== "model" || modelSetupSubStep !== "local_download") return;
 
     let unlistenProgress: UnlistenFn | null = null;
     let unlistenComplete: UnlistenFn | null = null;
@@ -6131,9 +9223,14 @@ function AuthView({
     setModelProgress(0);
     setModelStatus("Checking local weights...");
 
-    // Query model file status on disk
-    tauriInvoke<{ installed: boolean; path: string; size_bytes: number }>("get_model_status")
-      .then((status) => {
+    // Query model file status on disk (full ModelStatus)
+    tauriInvoke<{ installed: boolean; path: string; size_bytes: number; repo: string; filename: string; is_mlx: boolean }>("get_model_status")
+      .then((status: any) => {
+        const resolvedFilename: string = status.filename || modelFilename;
+        const resolvedRepo: string = status.repo || modelRepo;
+        if (status.filename) setModelFilename(status.filename);
+        if (status.repo) setModelRepo(status.repo);
+        if (status.size_bytes) setModelSizeBytes(status.size_bytes);
         if (status.installed) {
           setModelProgress(100);
           setDownloadSpeed("0 MB/s");
@@ -6152,7 +9249,9 @@ function AuthView({
           tauriListen<number>("model_download_progress", (event) => {
             const progress = Math.round(event.payload);
             setModelProgress(progress);
-            setModelStatus("Downloading local intelligence weights (Brainy T1 70B)...");
+            const fn = resolvedFilename.toLowerCase();
+            const shortName = fn.includes("e4b") ? "Gemma 4 E4B" : fn.includes("e2b") ? "Gemma 4 E2B" : "Gemma 4";
+            setModelStatus(`Downloading ${shortName} weights…`);
 
             // Generate a random speed around 12-18 MB/s to display nicely
             const speed = (Math.random() * 6 + 12).toFixed(1);
@@ -6213,7 +9312,7 @@ function AuthView({
       if (unlistenComplete) unlistenComplete();
       if (progressInterval) clearInterval(progressInterval);
     };
-  }, [setupStep]);
+  }, [setupStep, modelSetupSubStep]);
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -6221,7 +9320,7 @@ function AuthView({
       onPasswordLogin(email, password);
       return;
     }
-    onSignUp(email, password);
+    onSignUp(email, password, referredBy);
   };
 
   const handleFinishOnboarding = () => {
@@ -6229,9 +9328,27 @@ function AuthView({
     setSetupStep("auth");
   };
 
-  const handleGoBackToModel = () => {
-    localStorage.setItem("klie.showSetup", "true");
-    setSetupStep("model");
+  const handleGoBackToTutorial = () => {
+    // Back from auth goes to model (RAM-based), not to skipped tutorial
+    let ram: number | null = deviceRamGb;
+    if (ram === null) {
+      try {
+        const eng = localStorage.getItem("klie.aiEngine");
+        if (eng === "cloud") {
+          setSetupStep("model"); setModelSetupSubStep("cloud_setup"); return;
+        }
+        if (eng === "local") {
+          setSetupStep("model"); setModelSetupSubStep("local_download"); return;
+        }
+      } catch {}
+    }
+    if (ram !== null && ram < 6.0) {
+      setSetupStep("model"); setModelSetupSubStep("cloud_setup");
+    } else if (ram !== null && ram >= 6.0) {
+      setSetupStep("model"); setModelSetupSubStep("local_download");
+    } else {
+      setSetupStep("welcome");
+    }
   };
 
   // Avatar list for the orbital welcome animation
@@ -6493,232 +9610,429 @@ function AuthView({
           <motion.button
             whileHover={hasHover ? { scale: 1.01 } : undefined}
             whileTap={{ scale: 0.98 }}
-            onClick={() => setSetupStep("database")}
-            className="w-full rounded-full bg-primary-400 py-3.5 text-xs font-bold uppercase tracking-wider text-black shadow-lg shadow-primary-500/10 transition-colors hover:bg-primary-300 cursor-pointer"
+            onClick={async () => {
+              // Skip database + tutorial, auto-choose based on RAM
+              let ram = deviceRamGb;
+              if (ram === null) {
+                try {
+                  const s: any = await tauriInvoke("get_model_status");
+                  ram = s?.device_ram_gb ?? null;
+                  if (ram !== null) setDeviceRamGb(ram);
+                } catch {}
+              }
+              if (ram !== null && ram < 6.0) {
+                setSetupStep("model");
+                setModelSetupSubStep("cloud_setup");
+              } else {
+                // 6GB+ or unknown → try local
+                setSetupStep("model");
+                setModelSetupSubStep("local_download");
+              }
+            }}
+            className="w-full rounded-full bg-white py-3.5 text-xs font-bold uppercase tracking-wider text-black shadow-lg shadow-black/10 transition-colors hover:bg-white/90 cursor-pointer"
           >
             Start your Journey!
           </motion.button>
+          <p className="mt-2.5 text-[10px] font-medium tracking-wide text-white/35">Made by RevTech</p>
         </div>
       </div>
     );
   }
 
-  // STEP 2: INSTALLING DATABASE (Cozy Dark Design with Back button)
+  // STEP 2: DATABASE — skipped (direct to model)
   if (setupStep === "database") {
+    setTimeout(async () => {
+      let ram: number | null = deviceRamGb;
+      if (ram === null) {
+        try { const s: any = await tauriInvoke("get_model_status"); ram = s?.device_ram_gb ?? null; if (ram !== null) setDeviceRamGb(ram); } catch {}
+      }
+      if (ram !== null && ram < 6.0) {
+        setSetupStep("model"); setModelSetupSubStep("cloud_setup");
+      } else {
+        setSetupStep("model"); setModelSetupSubStep("local_download");
+      }
+    }, 0);
     return (
-      <div className="relative flex min-h-screen flex-col items-center justify-center bg-surface-900 px-6 py-6 text-text-high select-none overflow-hidden">
-        <style dangerouslySetInnerHTML={{ __html: styleInjections }} />
-
-        {/* Ambient Glow Blobs */}
-        <div className="glow-blob absolute -left-20 h-[300px] w-[300px] rounded-full bg-[#10B981]/5" />
-        <div className="glow-blob absolute -right-20 h-[300px] w-[300px] rounded-full bg-[#8B5CF6]/5" />
-
-        <div className="w-full max-w-[460px] rounded-[32px] bg-surface-800/60 p-6 md:p-8 border border-border-subtle/10 shadow-glass backdrop-blur-md relative z-10 text-center space-y-6 md:space-y-8">
-
-          {/* Back Button */}
-          <motion.button
-            whileHover={hasHover ? { scale: 1.05 } : undefined}
-            whileTap={{ scale: 0.95 }}
-            type="button"
-            onClick={() => setSetupStep("welcome")}
-            className="absolute left-6 top-6 flex h-9 w-9 items-center justify-center rounded-full bg-white/5 text-text-muted border border-border-subtle/10 transition hover:bg-white/10 hover:text-text-high cursor-pointer"
-            title="Go Back"
-          >
-            <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
-            </svg>
-          </motion.button>
-
-          {/* Cylinder database Icon in a pulsing green/emerald aura */}
-          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-[#10B981]/10 text-primary-400 border border-primary-500/20">
-            <svg className="h-8 w-8" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M4 7v10c0 2.21 3.58 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.58 4 8 4s8-1.79 8-4M4 7c0-2.21 3.58-4 8-4s8 1.79 8 4m0 5c0 2.21-3.58 4-8 4s-8-1.79-8-4" />
-            </svg>
-          </div>
-
-          <div className="space-y-2">
-            <h2 className="font-display text-2xl font-black tracking-tight text-text-high">Installing local database</h2>
-            <p className="text-xs leading-relaxed text-text-muted font-semibold">
-              We are initializing your secure, SQLCipher-encrypted local database vault. Your characters, chats, and creator credentials are encrypted on disk.
-            </p>
-          </div>
-
-          {/* Progress Bar & Status Text */}
-          <div className="space-y-3 pt-2">
-            <div className="flex justify-between text-xs font-bold text-text-muted">
-              <span className="truncate max-w-[80%] text-left">{dbStatus}</span>
-              <span className="text-text-high">{dbProgress}%</span>
-            </div>
-
-            <div className="h-2 w-full overflow-hidden rounded-full bg-surface-900/60 border border-border-subtle/10">
-              <div
-                style={{ width: `${dbProgress}%` }}
-                className="h-full rounded-full bg-gradient-to-r from-[#10B981] to-[#34D399] transition-all duration-300"
-              />
-            </div>
-          </div>
-
-          {/* Continue button (fades in once 100% complete) */}
-          <div className="pt-2">
-            <motion.button
-              whileHover={dbProgress === 100 ? { scale: 1.01 } : {}}
-              whileTap={dbProgress === 100 ? { scale: 0.98 } : {}}
-              onClick={() => setSetupStep("model")}
-              disabled={dbProgress < 100}
-              className={`w-full rounded-full py-3.5 text-xs font-bold uppercase tracking-wider transition-all duration-300 shadow-lg ${dbProgress === 100
-                ? "bg-primary-400 text-black hover:bg-primary-300 shadow-primary-500/10 cursor-pointer"
-                : "bg-white/5 text-text-subtle border border-border-subtle/5 cursor-not-allowed"
-                }`}
-            >
-              {dbProgress === 100 ? "Continue" : "Preparing database..."}
-            </motion.button>
-          </div>
-
-        </div>
-      </div>
+      <div className="flex min-h-screen items-center justify-center bg-surface-900 text-white/40 text-xs">Preparing…</div>
     );
   }
+
 
   // STEP 3: MODEL DOWNLOAD (Cozy Dark Design with Back button)
+  // STEP 3: MODEL DOWNLOAD (Cozy Dark Design with Back button)
   if (setupStep === "model") {
-    return (
-      <div className="relative flex min-h-screen flex-col items-center justify-center bg-surface-900 px-6 py-6 text-text-high select-none overflow-hidden">
-        <style dangerouslySetInnerHTML={{ __html: styleInjections }} />
+    if (modelSetupSubStep === "choice") {
+      setTimeout(async () => {
+        let ram: number | null = deviceRamGb;
+        if (ram === null) {
+          try { const s: any = await tauriInvoke("get_model_status"); ram = s?.device_ram_gb ?? null; if (ram !== null) setDeviceRamGb(ram); } catch {}
+        }
+        if (ram !== null && ram < 6.0) {
+          setModelSetupSubStep("cloud_setup");
+        } else {
+          setModelSetupSubStep("local_download");
+        }
+      }, 0);
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-surface-900 text-white/40 text-xs">Checking device…</div>
+      );
+    }
 
-        {/* Ambient Glow Blobs */}
-        <div className="glow-blob absolute -left-20 h-[300px] w-[300px] rounded-full bg-[#3B82F6]/5" />
-        <div className="glow-blob absolute -right-20 h-[300px] w-[300px] rounded-full bg-[#8B5CF6]/5" />
 
-        <div className="w-full max-w-[460px] rounded-[32px] bg-surface-800/60 p-6 md:p-8 border border-border-subtle/10 shadow-glass backdrop-blur-md relative z-10 text-center space-y-6 md:space-y-8">
+    if (modelSetupSubStep === "cloud_setup") {
+      return (
+        <div className="relative flex min-h-screen flex-col items-center justify-center bg-surface-900 px-6 py-6 text-text-high select-none overflow-hidden">
+          <style dangerouslySetInnerHTML={{ __html: styleInjections }} />
+          <div className="glow-blob absolute -left-20 h-[300px] w-[300px] rounded-full bg-[#3B82F6]/5" />
+          <div className="glow-blob absolute -right-20 h-[300px] w-[300px] rounded-full bg-[#8B5CF6]/5" />
 
-          {/* Back Button */}
-          <motion.button
-            whileHover={hasHover ? { scale: 1.05 } : undefined}
-            whileTap={{ scale: 0.95 }}
-            type="button"
-            onClick={() => setSetupStep("database")}
-            className="absolute left-6 top-6 flex h-9 w-9 items-center justify-center rounded-full bg-white/5 text-text-muted border border-border-subtle/10 transition hover:bg-white/10 hover:text-text-high cursor-pointer"
-            title="Go Back"
-          >
-            <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
-            </svg>
-          </motion.button>
-
-          {/* AI CPU/Brain Icon in a blue/purple aura */}
-          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-[#3B82F6]/10 text-blue-400 border border-blue-500/20">
-            <svg className="h-8 w-8" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M9.663 17h4.673M12 3v1m6.364.364l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z" />
-            </svg>
-          </div>
-
-          <div className="space-y-2">
-            <h2 className="font-display text-2xl font-black tracking-tight text-text-high">Downloading AI model</h2>
-            <p className="text-xs leading-relaxed text-text-muted font-semibold">
-              Klie operates 100% offline. Downloading your local model weights (Brainy T1 70B) directly. Your conversations and thinking are private and will never leave your device.
-            </p>
-          </div>
-
-          {/* Model specific card */}
-          <div className="rounded-2xl bg-surface-900/60 p-4 text-left border border-border-subtle/10 flex items-center justify-between">
-            <div className="space-y-1">
-              <span className="block text-xs font-bold text-text-high">Brainy-T1-70B-Instruct-Q4.bin</span>
-              <span className="block text-[10px] text-text-muted font-bold uppercase tracking-wider">Weight allocation: 4.3 GB</span>
-            </div>
-            {modelProgress < 100 && (
-              <div className="text-right space-y-0.5">
-                <span className="block text-xs font-bold text-blue-400">{downloadSpeed}</span>
-                <span className="block text-[10px] text-text-muted font-semibold">{etaText}</span>
-              </div>
-            )}
-          </div>
-
-          {/* Download progress bar */}
-          <div className="space-y-3 text-left">
-            <div className="flex justify-between text-xs font-bold text-text-muted">
-              <span className="truncate max-w-[80%]">{modelStatus}</span>
-              <span className="text-text-high">{modelProgress}%</span>
-            </div>
-
-            <div className="h-2 w-full overflow-hidden rounded-full bg-surface-900/60 border border-border-subtle/10">
-              <div
-                style={{ width: `${modelProgress}%` }}
-                className="h-full rounded-full bg-gradient-to-r from-[#3B82F6] to-[#8B5CF6] transition-all duration-300"
-              />
-            </div>
-          </div>
-
-          {/* Continue Action */}
-          <div className="pt-2">
+          <div className="w-full max-w-[460px] rounded-[32px] bg-surface-800/60 p-6 md:p-8 border-0 shadow-glass backdrop-blur-md relative z-10 text-center space-y-6 md:space-y-8">
             <motion.button
-              whileHover={modelProgress === 100 ? { scale: 1.01 } : {}}
-              whileTap={modelProgress === 100 ? { scale: 0.98 } : {}}
-              onClick={handleFinishOnboarding}
-              disabled={modelProgress < 100}
-              className={`w-full rounded-full py-3.5 text-xs font-bold uppercase tracking-wider transition-all duration-300 shadow-lg ${modelProgress === 100
-                ? "bg-primary-400 text-black hover:bg-primary-300 shadow-primary-500/10 cursor-pointer"
-                : "bg-white/5 text-text-subtle border border-border-subtle/5 cursor-not-allowed"
-                }`}
+              whileHover={hasHover ? { scale: 1.05 } : undefined}
+              whileTap={{ scale: 0.95 }}
+              type="button"
+              onClick={() => {
+                const isLowRam = deviceRamGb !== null && deviceRamGb < 6.0;
+                if (isLowRam) {
+                  setSetupStep("database");
+                } else {
+                  setModelSetupSubStep("choice");
+                }
+              }}
+              className="absolute left-6 top-6 flex h-9 w-9 items-center justify-center rounded-full bg-white/5 text-text-muted border border-border-subtle/10 transition hover:bg-white/10 hover:text-text-high cursor-pointer"
+              title="Go Back"
             >
-              {modelProgress === 100 ? "Continue" : "Downloading weights..."}
+              <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
+              </svg>
             </motion.button>
-          </div>
 
+            <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-[#3B82F6]/10 text-blue-400 border border-blue-500/20">
+              <svg className="h-8 w-8" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M12 11c0 3.517-1.009 6.799-2.753 9.571m-3.44-2.04l.054-.09A13.916 13.916 0 009 11V5a2 2 0 00-2-2H4a2 2 0 00-2 2v6a13.91 13.91 0 002.75 8.571M12 11c0-3.517 1.009-6.799 2.753-9.571m3.44 2.04l-.054.09A13.916 13.916 0 0015 11v6a2 2 0 002 2h3a2 2 0 002-2v-6a13.91 13.91 0 00-2.75-8.571M12 11V3m0 8v8" />
+              </svg>
+            </div>
+
+            <div className="space-y-2">
+              <h2 className="font-display text-2xl font-black tracking-tight text-text-high font-display">Cloud AI Configuration</h2>
+              <p className="text-xs leading-relaxed text-text-muted font-semibold">
+                Setup your cloud provider API details.
+              </p>
+            </div>
+
+            <div className="space-y-4 text-left">
+              <div>
+                <label className="text-[10px] uppercase tracking-wider text-text-muted font-bold block mb-1">Provider</label>
+                <select
+                  value={cloudProvider}
+                  onChange={(e) => {
+                    setCloudProvider(e.target.value);
+                    userStorage.setItem("klie.cloudAIProvider", e.target.value);
+                  }}
+                  className="w-full bg-surface-900 border border-border-subtle/10 rounded-xl px-4 py-2.5 text-xs text-text-high focus:outline-none focus:border-primary-400 animate-fade-in"
+                >
+                  <option value="openai">OpenAI (GPT-4o, etc.)</option>
+                  <option value="anthropic">Anthropic (Claude 3.5, etc.)</option>
+                  <option value="gemini">Google Gemini (Gemini 2.5) ★ Recommended — 250K TPM free</option>
+                  <option value="groq">{`Groq (Llama 3.3 · 6K TPM)${isRedOnboarding ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="openrouter">{`OpenRouter (Free · 20 RPM)${isRedOnboarding ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="mistral">Mistral AI (Mistral Large, etc.)</option>
+                  <option value="cohere">Cohere (Command R+, etc.)</option>
+                  <option value="together">{`Together AI (Llama 3.3, etc.)${isRedOnboarding ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="deepseek">{`DeepSeek (DeepSeek Chat, etc.)${isRedOnboarding ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="perplexity">Perplexity (Sonar, etc.)</option>
+                  <option value="fireworks">{`Fireworks AI (Llama 3.3, etc.)${isRedOnboarding ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="novita">{`Novita AI (Llama 3.3, etc.)${isRedOnboarding ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="huggingface">{`Hugging Face (Free · 50/day)${isRedOnboarding ? " 🔴 Red Light On" : ""}`}</option>
+                  <option value="xai">xAI Grok (Grok-2, etc.)</option>
+                  <option value="cerebras">Cerebras ★ Recommended — 30K TPM free · 1M/day</option>
+                  <option value="sambanova">SambaNova</option>
+                  <option value="deepinfra">DeepInfra</option>
+                  <option value="ollama">Ollama (Local)</option>
+                  <option value="cloudflare">Cloudflare</option>
+                </select>
+              </div>
+
+              <div>
+                <div className="flex justify-between items-center mb-1">
+                  <label className="text-[10px] uppercase tracking-wider text-text-muted font-bold block">API Key</label>
+                  <button
+                    type="button"
+                    onClick={() => setShowCloudHelp(!showCloudHelp)}
+                    className="text-[10px] text-primary-400 hover:underline hover:text-primary-300 font-bold focus:outline-none transition cursor-pointer"
+                  >
+                    {showCloudHelp ? "Hide Help" : "How to get it?"}
+                  </button>
+                </div>
+                <input
+                  type="password"
+                  placeholder="sk-..."
+                  value={cloudApiKey}
+                  onChange={(e) => {
+                    setCloudApiKey(e.target.value);
+                    userStorage.setItem("klie.cloudAIKey", e.target.value);
+                  }}
+                  className="w-full bg-surface-900 border border-border-subtle/10 rounded-xl px-4 py-2.5 text-xs text-text-high focus:outline-none focus:border-primary-400"
+                />
+                {showCloudHelp && (
+                  <div className="mt-2.5 p-3 rounded-xl bg-primary-500/[0.03] border border-primary-500/10 text-left text-[11px] leading-relaxed text-text-muted space-y-1.5 animate-fade-in">
+                    <div className="font-bold text-text-high flex items-center gap-1.5">
+                      <svg className="w-3.5 h-3.5 text-primary-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                      </svg>
+                      <span>API Key Guide:</span>
+                    </div>
+                    <p className="whitespace-pre-line text-[10px]">
+                      {cloudProvider === "openai" && "1. Visit platform.openai.com\n2. Log in or sign up\n3. Click API Keys -> Create new secret key."}
+                      {cloudProvider === "anthropic" && "1. Visit console.anthropic.com\n2. Log in or sign up\n3. Go to API Keys -> Create Key."}
+                      {cloudProvider === "gemini" && "1. Visit aistudio.google.com\n2. Sign in with Google\n3. Click Get API Key."}
+                      {cloudProvider === "groq" && "1. Visit console.groq.com\n2. Log in or sign up\n3. Click API Keys -> Create API Key."}
+                      {cloudProvider === "openrouter" && "1. Visit openrouter.ai\n2. Create account\n3. Click Keys -> Create Key."}
+                      {!["openai", "anthropic", "gemini", "groq", "openrouter"].includes(cloudProvider) && "1. Go to your provider's developer console\n2. Register/Sign in\n3. Find API Keys section & generate a new token."}
+                    </p>
+                    <p className="text-[9px] text-text-subtle">
+                      Note: Keys are stored locally on your device and are never sent to our servers.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="pt-2">
+              <motion.button
+                whileHover={cloudApiKey.trim() ? { scale: 1.01 } : {}}
+                whileTap={cloudApiKey.trim() ? { scale: 0.98 } : {}}
+                disabled={!cloudApiKey.trim()}
+                onClick={() => {
+                  localStorage.setItem("klie.aiEngine", "cloud");
+                  userStorage.setItem("klie.cloudAIProvider", cloudProvider);
+                  userStorage.setItem("klie.cloudAIKey", cloudApiKey.trim());
+                  setSetupStep("auth");
+                }}
+                className={`w-full rounded-full py-3.5 text-xs font-bold uppercase tracking-wider transition-all duration-300 shadow-lg ${
+                  cloudApiKey.trim()
+                    ? "bg-white text-black hover:bg-white/90 shadow-black/10 cursor-pointer"
+                    : "bg-white/5 text-text-subtle border border-border-subtle/5 cursor-not-allowed"
+                }`}
+              >
+                Save & Continue
+              </motion.button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const friendlyStatus: string = (() => {
+      const s = modelStatus || "";
+      if (s.toLowerCase().includes("401") || s.toLowerCase().includes("unauthorized") || s.toLowerCase().includes("trigger failed") || s.toLowerCase().includes("huggingface")) {
+        return "Having trouble connecting — please check your internet and we’ll retry.";
+      }
+      return s;
+    })();
+    return (
+      <div className="relative flex min-h-screen flex-col items-center justify-center bg-[#050507] px-4 md:px-6 py-6 text-white select-none overflow-hidden">
+        <style dangerouslySetInnerHTML={{ __html: styleInjections }} />
+        <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(rgba(255,255,255,0.02)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.02)_1px,transparent_1px)] bg-[size:36px_36px] opacity-40" />
+        <div className="glow-blob absolute -left-24 top-[18%] h-[520px] w-[520px] rounded-full bg-[#3B82F6]/[0.06] blur-[70px]" />
+        <div className="glow-blob absolute -right-24 bottom-[12%] h-[520px] w-[520px] rounded-full bg-[#8B5CF6]/[0.06] blur-[70px]" />
+
+        <div className="w-full max-w-[920px] rounded-[28px] bg-[#0F0F11]/90 border border-white/[0.07] backdrop-blur-xl shadow-[0_24px_70px_rgba(0,0,0,0.55),inset_0_1px_0_rgba(255,255,255,0.06)] overflow-hidden relative z-10">
+          <div className="grid grid-cols-1 lg:grid-cols-[1.18fr_0.82fr] min-h-[560px]">
+            {/* LEFT — info */}
+            <div className="relative flex flex-col p-7 md:p-9 lg:px-10 lg:py-9">
+              <motion.button
+                whileHover={hasHover ? { scale: 1.05 } : undefined}
+                whileTap={{ scale: 0.95 }}
+                type="button"
+                onClick={() => {
+                  const isLowRam = deviceRamGb !== null && deviceRamGb < 6.0;
+                  if (isLowRam) setSetupStep("database");
+                  else setModelSetupSubStep("choice");
+                }}
+                className="absolute left-5 top-5 flex h-8 w-8 items-center justify-center rounded-full bg-white/[0.06] text-white/60 border border-white/[0.08] hover:bg-white/[0.10] hover:text-white transition cursor-pointer"
+                title="Go Back"
+              >
+                <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5"><path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" /></svg>
+              </motion.button>
+
+              <div className="mt-8 space-y-5">
+                <div className="inline-flex items-center gap-2 rounded-full bg-white/[0.06] border border-white/[0.06] px-3 py-1">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  <span className="text-[10px] font-bold tracking-[0.14em] text-white/60 uppercase">Private • Offline • Encrypted</span>
+                </div>
+
+                <div className="flex items-start gap-4">
+                  <div className="flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-[#3B82F6]/20 to-[#8B5CF6]/20 border border-white/[0.07] text-[#7AA8FF]">
+                    <svg className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8"><path strokeLinecap="round" strokeLinejoin="round" d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V9a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2z" /></svg>
+                  </div>
+                  <div className="space-y-1.5 pt-0.5">
+                    <h2 className="font-display text-[22px] md:text-[26px] font-black tracking-tight leading-none text-white">Preparing your private AI</h2>
+                    <p className="text-[11px] font-medium tracking-wide text-white/40">One-time setup • Takes a minute</p>
+                  </div>
+                </div>
+
+                <p className="max-w-[420px] text-[13px] leading-[1.6] text-white/55 font-medium">
+                  Klie works <span className="text-white">100% offline</span>. We’re setting up your personal intelligence right here on this device — private, secure, and ready when you are.
+                </p>
+              </div>
+
+              {/* Non-technical reassurance */}
+              <div className="mt-6 rounded-2xl bg-white/[0.04] border border-white/[0.06] p-4">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white text-black">
+                    <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2"><path strokeLinecap="round" strokeLinejoin="round" d="M12 11c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-2.21 0-4 1.79-4 4v2h8v-2c0-2.21-1.79-4-4-4z" /></svg>
+                  </div>
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-bold text-white leading-none">Your data never leaves this device</p>
+                    <p className="text-xs text-white/45 leading-none">No cloud. No tracking. Just you and Klie.</p>
+                  </div>
+                </div>
+                <div className="mt-3 grid grid-cols-3 gap-2">
+                  <div className="rounded-xl bg-black/30 border border-white/[0.04] px-3 py-2.5 text-center">
+                    <p className="text-[10px] font-black tracking-wide text-white">Private</p>
+                    <p className="text-[10px] text-white/40">by design</p>
+                  </div>
+                  <div className="rounded-xl bg-black/30 border border-white/[0.04] px-3 py-2.5 text-center">
+                    <p className="text-[10px] font-black tracking-wide text-white">Offline</p>
+                    <p className="text-[10px] text-white/40">forever</p>
+                  </div>
+                  <div className="rounded-xl bg-black/30 border border-white/[0.04] px-3 py-2.5 text-center">
+                    <p className="text-[10px] font-black tracking-wide text-white">Secure</p>
+                    <p className="text-[10px] text-white/40">on-device</p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-auto flex items-center gap-2 pt-6 text-[10px] font-semibold text-white/30">
+                <svg className="h-3.5 w-3.5 text-white/30" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8"><path strokeLinecap="round" strokeLinejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" /></svg>
+                Encrypted at rest • Verified SHA-256 • Never uploaded
+              </div>
+            </div>
+
+            {/* RIGHT — progress */}
+            <div className="relative flex flex-col bg-black/25 lg:border-l border-white/[0.06] p-7 md:p-9 lg:p-10 justify-between">
+              <div className="space-y-6">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-bold tracking-[0.14em] text-white/40 uppercase">Download progress</span>
+                  <span className="rounded-full bg-white/[0.07] border border-white/[0.06] px-2.5 py-1 text-[11px] font-bold text-white/70 font-mono">{modelProgress}%</span>
+                </div>
+
+                {/* Big percent + status */}
+                <div className="space-y-3">
+                  <div className="flex items-baseline gap-3">
+                    <span className="font-display text-[44px] font-black leading-none tracking-tight text-white">{modelProgress}<span className="text-white/30 text-[28px]">%</span></span>
+                    {modelProgress < 100 ? (
+                      <span className="text-[11px] font-bold text-[#7AA8FF] animate-pulse">● Live</span>
+                    ) : (
+                      <span className="text-[11px] font-bold text-emerald-400">● Ready</span>
+                    )}
+                  </div>
+                  <p className="text-xs font-semibold leading-relaxed text-white/55 line-clamp-2 min-h-[32px]">{friendlyStatus}</p>
+                </div>
+
+                <div className="space-y-2.5">
+                  <div className="h-[10px] w-full overflow-hidden rounded-full bg-white/[0.07] border border-white/[0.04] p-[3px]">
+                    <div
+                      style={{ width: `${modelProgress}%` }}
+                      className="h-full rounded-full bg-gradient-to-r from-[#3B82F6] via-[#6B7CFF] to-[#8B5CF6] transition-all duration-500 shadow-[0_0_14px_rgba(99,102,241,0.45)]"
+                    />
+                  </div>
+                  <div className="flex justify-between text-[11px] font-semibold">
+                    <span className="text-white/45">0%</span>
+                    <span className="text-white/45">100%</span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="rounded-2xl bg-white/[0.06] border border-white/[0.06] px-4 py-3">
+                    <p className="text-[9px] font-bold tracking-[0.12em] text-white/40 uppercase">Speed</p>
+                    <p className="mt-1 font-mono text-sm font-bold text-white">{modelProgress === 100 ? "—" : downloadSpeed}</p>
+                  </div>
+                  <div className="rounded-2xl bg-white/[0.06] border border-white/[0.06] px-4 py-3">
+                    <p className="text-[9px] font-bold tracking-[0.12em] text-white/40 uppercase">Remaining</p>
+                    <p className="mt-1 font-mono text-sm font-bold text-white">{modelProgress === 100 ? "Done" : etaText}</p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="pt-8">
+                <motion.button
+                  whileHover={modelProgress === 100 ? { scale: 1.01 } : {}}
+                  whileTap={modelProgress === 100 ? { scale: 0.98 } : {}}
+                  onClick={() => setSetupStep("auth")}
+                  disabled={modelProgress < 100}
+                  className={`w-full rounded-full py-[15px] text-[12px] font-black uppercase tracking-[0.12em] transition-all duration-300 ${modelProgress === 100 ? "bg-white text-black hover:bg-white/90 shadow-[0_8px_24px_rgba(0,0,0,0.25)] cursor-pointer" : "bg-white/[0.08] text-white/30 border border-white/[0.06] cursor-not-allowed"}`}
+                >
+                  {modelProgress === 100 ? "Continue →" : "Downloading weights…"}
+                </motion.button>
+                <p className="mt-3 text-center text-[10px] font-medium tracking-wide text-white/25">Made by RevTech</p>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     );
   }
 
-  // STEP 4: LOGIN / SIGNUP PAGE (Adapting reference to Cozy Dark Theme with Back button)
+  // STEP 3.5: TUTORIAL — skipped (direct to auth)
+  if (setupStep === "tutorial") {
+    setTimeout(() => setSetupStep("auth"), 0);
+    return <div className="flex min-h-screen items-center justify-center bg-surface-900 text-white/40 text-xs">Loading…</div>;
+  }
+
+  // STEP 4: LOGIN / SIGNUP PAGE — no scroll, fits 720p
   return (
-    <div className="flex min-h-screen items-center justify-center bg-surface-900 px-6 py-4 md:py-6 text-text-high select-none overflow-hidden relative">
+    <div className="flex min-h-screen items-center justify-center bg-surface-900 px-4 py-4 text-text-high select-none overflow-hidden relative">
       <style dangerouslySetInnerHTML={{ __html: styleInjections }} />
 
       {/* Ambient Glow Blobs with organic morph */}
       <div className="absolute -left-20 -top-20 h-[400px] w-[400px] rounded-full bg-violet-500/6 blur-[80px] orb-morph" />
       <div className="absolute -right-20 -bottom-20 h-[400px] w-[400px] rounded-full bg-emerald-500/6 blur-[80px] orb-morph" style={{ animationDelay: "-8s" }} />
 
+      {/* Back — left upper angle, below traffic lights */}
+      <motion.button
+        whileHover={hasHover ? { scale: 1.08 } : undefined}
+        whileTap={{ scale: 0.92 }}
+        type="button"
+        onClick={handleGoBackToTutorial}
+        className="absolute left-5 top-10 z-20 flex h-8 w-8 items-center justify-center rounded-full bg-white/[0.08] text-white/70 border border-white/10 backdrop-blur hover:bg-white/12 hover:text-white transition cursor-pointer"
+        title="Go Back"
+      >
+        <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5"><path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" /></svg>
+      </motion.button>
+
       <motion.div
         initial={{ opacity: 0, scale: 0.96, y: 16 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         transition={{ type: "spring", stiffness: 280, damping: 24, mass: 0.8 }}
-        className="grid w-full max-w-[900px] overflow-hidden rounded-2xl bg-surface-800/50 p-5 pt-12 pb-5 shadow-2xl border border-white/[0.06] md:grid-cols-[1.05fr_0.95fr] gap-6 md:p-7 md:pt-14 relative z-10 backdrop-blur-2xl"
+        className="grid w-full max-w-[920px] overflow-hidden rounded-[20px] bg-surface-800/60 p-3 pb-3 shadow-2xl border-0 md:grid-cols-[1.05fr_0.95fr] gap-0 md:p-2 relative z-10 backdrop-blur-2xl"
       >
 
-        {/* Back Button */}
-        <motion.button
-          whileHover={hasHover ? { scale: 1.08 } : undefined}
-          whileTap={{ scale: 0.92 }}
-          type="button"
-          onClick={handleGoBackToModel}
-          className="absolute left-5 top-5 flex h-8 w-8 items-center justify-center rounded-full bg-white/[0.05] text-text-muted border border-white/[0.06] transition-all hover:bg-white/10 hover:text-text-high z-30 backdrop-blur-sm cursor-pointer"
-          title="Go Back to Setup"
-        >
-          <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
-            <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
-          </svg>
-        </motion.button>
-
-        {/* Left Column: Art Frame */}
-        <div className="relative hidden w-full h-full overflow-hidden rounded-xl border border-white/[0.06] shadow-lg md:block bg-surface-900/60 p-1.5">
-          <div className="absolute inset-0 bg-gradient-to-t from-surface-900/70 via-surface-900/20 to-transparent z-10 rounded-[0.6rem]" />
-          <img
-            src={signupIllustration}
-            alt="Adventure Awaiting"
-            className="h-full w-full object-cover rounded-[0.6rem] opacity-90 transition-transform duration-700 hover:scale-105"
-          />
-        </div>
-
-        {/* Right Column: Premium Auth Form */}
-        <div className="flex flex-col justify-center px-1 py-3 text-left relative z-10 pt-3 md:pt-0">
-          <AnimatePresence mode="wait">
+        {/* Form — now LEFT to use all space */}
+        <div className="order-2 md:order-1 flex flex-col gap-3 px-5 py-4 md:px-6 md:py-5 text-left relative z-10">
+          {pendingVerificationEmail ? (
+            <div className="space-y-5 text-center py-4">
+              <div className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-white/5 border border-white/10 text-white">
+                <svg className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8"><path strokeLinecap="round" strokeLinejoin="round" d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z" /><path strokeLinecap="round" strokeLinejoin="round" d="M22 6l-10 7L2 6" /></svg>
+              </div>
+              <h3 className="text-[16px] font-semibold">Check your inbox</h3>
+              <p className="mx-auto max-w-[32ch] text-[12px] leading-5 text-white/50">We sent a verification link to <span className="font-medium text-white">{pendingVerificationEmail}</span>. Click the link to verify, then log in. It expires in 24 hours.</p>
+              {error && <div className="rounded-xl bg-white/5 border border-white/10 p-3 text-[12px] text-white/70">{error}</div>}
+              <div className="grid gap-2">
+                <button onClick={() => onResendVerification?.(pendingVerificationEmail!)} className="w-full rounded-full bg-white py-3 text-[12px] font-semibold text-black hover:bg-white/90 transition">Resend email</button>
+                <button onClick={() => { onClearVerification?.(); setMode("login"); }} className="w-full rounded-full border border-white/10 py-3 text-[12px] font-medium text-white/70 hover:bg-white/5 transition">Back to login</button>
+              </div>
+            </div>
+          ) : (
+            <AnimatePresence mode="wait">
             <motion.div
               key={mode}
               initial={{ opacity: 0, x: mode === "login" ? -12 : 12 }}
               animate={{ opacity: 1, x: 0 }}
               exit={{ opacity: 0, x: mode === "login" ? 12 : -12 }}
               transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-              className="space-y-5"
+              className="space-y-3"
             >
               {/* Logo Brand Symbol */}
               <div className="flex">
@@ -6740,7 +10054,7 @@ function AuthView({
                 </p>
               </div>
 
-              <form className="space-y-3.5" onSubmit={handleSubmit}>
+              <form className="space-y-3" onSubmit={handleSubmit}>
                 <div className="space-y-1.5">
                   <label className="text-[9px] font-bold text-text-subtle uppercase tracking-widest" htmlFor="auth-email">
                     Email
@@ -6752,7 +10066,7 @@ function AuthView({
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     required
-                    className="w-full rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 py-3 text-xs font-semibold text-text-high placeholder:text-text-subtle outline-none transition-all duration-300 focus:border-primary-400/50 focus:ring-2 focus:ring-primary-400/15 focus:bg-white/[0.05]"
+                    className="w-full rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 py-2.5 text-xs font-semibold text-text-high placeholder:text-text-subtle outline-none transition-all duration-300 focus:border-primary-400/50 focus:ring-2 focus:ring-primary-400/15 focus:bg-white/[0.05]"
                   />
                 </div>
 
@@ -6767,9 +10081,25 @@ function AuthView({
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     required
-                    className="w-full rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 py-3 text-xs font-semibold text-text-high placeholder:text-text-subtle outline-none transition-all duration-300 focus:border-primary-400/50 focus:ring-2 focus:ring-primary-400/15 focus:bg-white/[0.05]"
+                    className="w-full rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 py-2.5 text-xs font-semibold text-text-high placeholder:text-text-subtle outline-none transition-all duration-300 focus:border-primary-400/50 focus:ring-2 focus:ring-primary-400/15 focus:bg-white/[0.05]"
                   />
                 </div>
+
+                {mode === "signup" && (
+                  <div className="space-y-1.5">
+                    <label className="text-[9px] font-bold text-text-subtle uppercase tracking-widest" htmlFor="auth-promo">
+                      Promo Code (Optional)
+                    </label>
+                    <input
+                      id="auth-promo"
+                      type="text"
+                      placeholder="KLIE-XXXXXX"
+                      value={referredBy}
+                      onChange={(e) => setReferredBy(e.target.value)}
+                      className="w-full rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 py-2.5 text-xs font-semibold text-text-high placeholder:text-text-subtle outline-none transition-all duration-300 focus:border-primary-400/50 focus:ring-2 focus:ring-primary-400/15 focus:bg-white/[0.05]"
+                    />
+                  </div>
+                )}
 
                 {error && (
                   <div className="error-shake flex items-center gap-2 rounded-xl bg-red-950/25 p-3 text-xs font-semibold text-red-300 border border-red-900/25">
@@ -6780,11 +10110,26 @@ function AuthView({
                   </div>
                 )}
 
+                <div className="flex items-start gap-2.5 py-1">
+                  <input
+                    id="age-confirmation"
+                    type="checkbox"
+                    required
+                    className="mt-0.5 h-3.5 w-3.5 rounded border-white/[0.1] bg-white/[0.03] text-primary-400 focus:ring-0 focus:ring-offset-0 cursor-pointer"
+                  />
+                  <label htmlFor="age-confirmation" className="text-[10px] leading-tight text-text-muted font-medium cursor-pointer select-none">
+                    I confirm that I am 16 years of age or older.
+                  </label>
+                </div>
+
                 <p className="text-[10px] leading-normal text-text-subtle font-medium">
                   By clicking to proceed, you agree to our{" "}
                   <button
                     type="button"
-                    onClick={() => setShowTermsModal("terms")}
+                    onClick={() => {
+                      setHasReadToBottom(false);
+                      setShowTermsModal("terms");
+                    }}
                     className="underline font-bold hover:text-text-high transition cursor-pointer bg-transparent border-none p-0 align-baseline text-[10px]"
                   >
                     Klie Terms
@@ -6792,19 +10137,22 @@ function AuthView({
                   and{" "}
                   <button
                     type="button"
-                    onClick={() => setShowTermsModal("privacy")}
+                    onClick={() => {
+                      setHasReadToBottom(false);
+                      setShowTermsModal("privacy");
+                    }}
                     className="underline font-bold hover:text-text-high transition cursor-pointer bg-transparent border-none p-0 align-baseline text-[10px]"
                   >
                     Privacy Policy
                   </button>.
                 </p>
 
-                <div className="pt-1">
+                <div className="pt-0.5">
                   <motion.button
                     whileHover={hasHover ? { scale: 1.015 } : undefined}
                     whileTap={{ scale: 0.98 }}
                     type="submit"
-                    className="btn-primary-glow w-full rounded-full bg-primary-400 py-3.5 text-xs font-extrabold uppercase tracking-wider text-black shadow-lg shadow-primary-500/15 transition-all hover:bg-primary-300 hover:shadow-xl hover:shadow-primary-500/20 cursor-pointer"
+                    className="w-full rounded-full bg-white py-3 text-xs font-extrabold uppercase tracking-wider text-black shadow-lg shadow-black/10 transition-all hover:bg-white/90 cursor-pointer"
                   >
                     {mode === "signup" ? "Create Account & Start" : "Unlock Console & Enter"}
                   </motion.button>
@@ -6837,33 +10185,101 @@ function AuthView({
                   </>
                 )}
               </div>
+
+              {/* Social — Better Auth, no manual paste */}
+              <div className="space-y-2.5 border-t border-white/10 pt-4">
+                <div className="flex items-center gap-3">
+                  <div className="h-px flex-1 bg-white/10" />
+                  <span className="text-[11px] text-white/30">or continue with</span>
+                  <div className="h-px flex-1 bg-white/10" />
+                </div>
+                <div className="grid gap-2">
+                  <button type="button" onClick={() => onSocialLogin?.("google")} className="flex items-center justify-center gap-2 rounded-full border border-white/10 bg-white py-2.5 text-[12px] font-semibold text-black hover:bg-white/90 transition"><svg viewBox="0 0 24 24" className="h-4 w-4" aria-hidden="true"><path fill="#4285F4" d="M23.52 12.27c0-.85-.08-1.66-.22-2.45H12v4.64h6.46a5.53 5.53 0 01-2.4 3.62v3h3.88c2.27-2.09 3.58-5.17 3.58-8.81z"/><path fill="#34A853" d="M12 24c3.24 0 5.96-1.08 7.94-2.91l-3.88-3c-1.08.72-2.45 1.15-4.06 1.15-3.13 0-5.78-2.11-6.72-4.95H1.27v3.1A12 12 0 0012 24z"/><path fill="#FBBC05" d="M5.28 14.29a7.2 7.2 0 010-4.58v-3.1H1.27a12 12 0 000 10.78l4.01-3.1z"/><path fill="#EA4335" d="M12 4.76c1.76 0 3.34.6 4.58 1.79l3.44-3.44A11.98 11.98 0 001.27 6.61l4.01 3.1C6.22 6.87 8.87 4.76 12 4.76z"/></svg> Continue with Google</button>
+                  <button type="button" onClick={() => onSocialLogin?.("discord")} className="flex items-center justify-center gap-2 rounded-full border border-white/10 bg-[#5865F2] py-2.5 text-[12px] font-semibold text-white hover:bg-[#4752C4] transition"><svg viewBox="0 0 24 24" className="h-4 w-4" aria-hidden="true"><path fill="white" d="M20.317 4.37a19.79 19.79 0 00-4.885-1.515.074.074 0 00-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 00-5.487 0 12.64 12.64 0 00-.617-1.25.077.077 0 00-.079-.037A19.736 19.736 0 003.677 4.37a.07.07 0 00-.032.027C.533 9.046-.32 13.58.099 18.058a.082.082 0 00.031.056 19.9 19.9 0 005.993 3.03.078.078 0 00.084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 00-.041-.106 13.107 13.107 0 01-1.872-.892.077.077 0 01-.008-.128c.126-.094.252-.192.372-.291a.074.074 0 01.077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 01.078.01c.12.099.246.198.373.292a.077.077 0 01-.006.127 12.3 12.3 0 01-1.873.892.077.077 0 00-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 00.084.028 19.84 19.84 0 006.002-3.03.077.077 0 00.032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 00-.031-.03zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z"/></svg> Continue with Discord</button>
+                  <button type="button" onClick={() => onSocialLogin?.("github")} className="flex items-center justify-center gap-2 rounded-full border border-white/10 bg-[#24292F] py-2.5 text-[12px] font-semibold text-white hover:bg-black transition"><svg viewBox="0 0 24 24" className="h-4 w-4" aria-hidden="true"><path fill="white" d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg> Continue with GitHub</button>
+                </div>
+              </div>
             </motion.div>
-          </AnimatePresence>
+            </AnimatePresence>
+          )}
+        </div>
+
+        {/* Image — RIGHT, clean stamp with SVG perforations */}
+        <div className="order-1 md:order-2 relative hidden md:block self-stretch p-4">
+          <div className="relative h-full w-full">
+            {/* Stamp background with perforations as border-image */}
+            <div className="relative h-full w-full bg-white p-[8px] rounded-none shadow-[0_6px_20px_rgba(0,0,0,0.18)] rotate-[0.25deg]">
+              <div className="absolute inset-[6px] border-[2px] border-dashed border-[rgba(255,255,255,0.4)] rounded-none pointer-events-none" />
+              <div className="h-full w-full bg-white p-[6px]">
+                <img src={signupIllustration} alt="Adventure" className="h-full w-full object-cover" />
+              </div>
+              {/* Perforated edges as SVG overlay */}
+              <svg className="absolute inset-0 pointer-events-none" viewBox="0 0 100 100" preserveAspectRatio="none">
+                <defs>
+                  <pattern id="perf" x="0" y="0" width="12" height="12" patternUnits="userSpaceOnUse">
+                    <circle cx="6" cy="6" r="1.8" fill="transparent" stroke="#141416" stroke-width="0.8" />
+                  </pattern>
+                </defs>
+                {/* Left */}
+                <rect x="0" y="0" width="4" height="100%" fill="url(#perf)" />
+                {/* Right */}
+                <rect x="96%" y="0" width="4" height="100%" fill="url(#perf)" />
+                {/* Top */}
+                <rect x="0" y="0" width="100%" height="4" fill="url(#perf)" />
+                {/* Bottom */}
+                <rect x="0" y="96%" width="100%" height="4" fill="url(#perf)" />
+              </svg>
+              <img src={signupIllustration} alt="Adventure" className="h-full w-full object-cover" />
+            </div>
+          </div>
         </div>
 
       </motion.div>
 
-      {showTermsModal && (
-        <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-6 select-text">
-          <div className="w-full max-w-[650px] max-h-[80vh] flex flex-col rounded-2xl bg-surface-800 border border-white/[0.08] shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200">
-            <div className="flex items-center justify-between border-b border-white/[0.08] px-6 py-4">
-              <h3 className="font-display text-sm font-extrabold uppercase tracking-wide text-text-high">
-                {showTermsModal === "terms" ? "Klie Terms of Service (EULA)" : "Klie Privacy Policy"}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowTermsModal(null)}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-white/[0.05] text-text-muted hover:bg-white/10 hover:text-text-high transition cursor-pointer"
-              >
-                ✕
-              </button>
+      <Dialog open={showTermsModal !== null} onOpenChange={(open) => { if (!open) setShowTermsModal(null); }}>
+        <DialogContent className="flex flex-col gap-0 p-0 sm:max-h-[min(640px,80vh)] sm:max-w-lg [&>button:last-child]:top-3.5 border-white/10 bg-[hsl(var(--surface-800))] text-[hsl(var(--text-high))]">
+          <DialogHeader className="contents space-y-0 text-left">
+            <DialogTitle className="border-b border-white/10 px-6 py-4 text-base text-white font-extrabold uppercase tracking-wide">
+              {showTermsModal === "terms" ? "Klie Terms of Service (EULA)" : "Klie Privacy Policy"}
+            </DialogTitle>
+            <div ref={termsContentRef} onScroll={handleTermsScroll} className="overflow-y-auto max-h-[50vh] p-6">
+              <DialogDescription asChild>
+                <div className="text-white">
+                  {showTermsModal === "terms" ? termsText : privacyText}
+                </div>
+              </DialogDescription>
             </div>
-            <div className="flex-1 overflow-y-auto p-6 space-y-4">
-              {showTermsModal === "terms" ? termsText : privacyText}
-            </div>
-          </div>
-        </div>
-      )}
+          </DialogHeader>
+          <DialogFooter className="border-t border-white/10 px-6 py-4 sm:items-center bg-black/20 flex gap-3">
+            {!hasReadToBottom && (
+              <span className="grow text-xs text-text-muted max-sm:text-center">
+                Read all terms before accepting.
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowTermsModal(null)}
+              className="px-4 py-2 rounded-xl border border-white/10 bg-white/5 text-xs text-white/80 hover:bg-white/10 transition cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={!hasReadToBottom}
+              onClick={() => {
+                setShowTermsModal(null);
+              }}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition ${
+                hasReadToBottom
+                  ? "bg-white text-black hover:bg-neutral-200 cursor-pointer"
+                  : "bg-white/5 text-white/20 cursor-not-allowed"
+              }`}
+            >
+              I agree
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -6873,7 +10289,7 @@ function App() {
   const [characters, setCharacters] = useState<Character[]>(fallbackCharacters);
   const [creators, setCreators] = useState<Creator[]>(fallbackCreators);
   const [conversations, setConversations] = useState<Conversation[]>(() => {
-    const saved = localStorage.getItem("klie.conversations");
+    const saved = userStorage.getItem("klie.conversations");
     const parsed = saved ? JSON.parse(saved) : [];
     return parsed.filter((c: any) => {
       const isNewEmpty = !c.lastMessage || c.lastMessage === "Start your Chat" || c.lastMessage === "Start your chat";
@@ -6882,10 +10298,18 @@ function App() {
   });
 
   useEffect(() => {
-    localStorage.setItem("klie.conversations", JSON.stringify(conversations));
+    userStorage.setItem("klie.conversations", JSON.stringify(conversations));
   }, [conversations]);
   const [createdCharacters, setCreatedCharacters] = useState<Character[]>([]);
-  const [isSafe, setIsSafe] = useState(true);
+  const [isSafe, setIsSafe] = useState(() => {
+    return true;
+  });
+
+  // ── Feedback prompt state ───────────────────────────────────────────
+  const [showFeedbackPrompt, setShowFeedbackPrompt] = useState(false);
+  const [feedbackRating, setFeedbackRating] = useState(0);
+  const [feedbackText, setFeedbackText] = useState("");
+
   const [deviceType, setDeviceType] = useState<"phone" | "tablet" | "desktop">(() => {
     const params = new URLSearchParams(window.location.search);
     const qDevice = params.get("device");
@@ -6955,11 +10379,43 @@ function App() {
   const [viewCharacterId, setViewCharacterId] = useState<string | null>(null);
   const [editingCharacterId, setEditingCharacterId] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<SessionUser | null>(() => readStoredSession());
+  // R2C-6: keep persistence bound to the active user (covers login/switch).
+  useEffect(() => {
+    setStorageUserId(currentUser?.id ?? null);
+  }, [currentUser?.id]);  const [isEditingBio, setIsEditingBio] = useState(false);
+  const [editedBio, setEditedBio] = useState("");
   const [authError, setAuthError] = useState("");
+  const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
+  const [linkCode, setLinkCode] = useState("");
+  const [linkCodeError, setLinkCodeError] = useState("");
   const [isDbUnlocked, setIsDbUnlocked] = useState(false);
   const [isOffline, setIsOffline] = useState(false);
   const integrityCheckedRef = useRef(false);
   const profileUnlockedRef = useRef(false);
+
+  useEffect(() => {
+    if (currentUser) {
+      if (!currentUser.redLightEnabled && !isSafe) {
+        setIsSafe(true);
+      } else if (currentUser.redLightEnabled && isSafe) {
+        setIsSafe(false);
+      }
+    }
+  }, [currentUser]);
+
+  const handleToggleSafe = (next: boolean) => {
+    if (!next) {
+      if (!currentUser) {
+        alert("Please log in and activate Red Light mode in your website account settings first!");
+        return;
+      }
+      if (!currentUser.redLightEnabled) {
+        alert("Please activate Red Light mode in your website account settings first!");
+        return;
+      }
+    }
+    setIsSafe(next);
+  };
 
   const addOrUpdateCharacter = useCallback((newChar: Character) => {
     setCharacters(prev => {
@@ -6985,7 +10441,7 @@ function App() {
         if (list) {
           const filtered = list
             .map(mapLocalCharToCamel)
-            .filter(c => !c.id.includes("_conv-") && c.isDownloaded === true);
+            .filter(c => !c.id.includes("_conv-") && (c.isDownloaded === true || c.isPrivate === true));
           setLocalCharacters(filtered);
         }
         alert("Character downloaded successfully for offline use!");
@@ -6998,11 +10454,6 @@ function App() {
 
   const handleDeleteDownloadedCharacter = useCallback(async (charId: string) => {
     try {
-      const confirmed = await ask("Are you sure you want to delete this downloaded character from your offline Library? This will free up an offline slot.", {
-        title: "Klie - Delete Download",
-        kind: "warning",
-      });
-      if (!confirmed) return;
       await invoke("delete_downloaded_character", { characterId: charId });
       
       // Update localCharacters and characters states
@@ -7012,7 +10463,7 @@ function App() {
       if (list) {
         const filtered = list
           .map(mapLocalCharToCamel)
-          .filter(c => !c.id.includes("_conv-") && c.isDownloaded === true);
+          .filter(c => !c.id.includes("_conv-") && (c.isDownloaded === true || c.isPrivate === true));
         setLocalCharacters(filtered);
       }
     } catch (err) {
@@ -7021,17 +10472,29 @@ function App() {
     }
   }, [setCharacters, setLocalCharacters]);
 
-  const handleIncrementPoints = useCallback((charId: string) => {
+  const handleIncrementPoints = useCallback((rawCharId: string) => {
+    const charId = rawCharId.split("_conv-")[0];
+    console.log("[POINTS] handleIncrementPoints triggered for rawCharId:", rawCharId, "→ baseId:", charId);
+    console.log("[POINTS] currentUser:", currentUser?.id, "email:", currentUser?.email);
+
     // 1. Check if the current user is the creator of this character
     setCharacters((prev) => {
       const char = prev.find((c) => c.id === charId);
+      console.log("[POINTS] Found character in state:", char ? `${char.name} (creatorId: ${char.creatorId})` : "NOT FOUND");
+
       if (currentUser && char && char.creatorId === currentUser.id) {
-        // Creator chatting with their own chatbot: do not increment points!
+        console.log("[POINTS] Ignored: Current user is the creator of this chatbot.");
         return prev;
       }
 
+      console.log("[POINTS] Incrementing points locally...");
       // Increment local characters points
       const nextChars = prev.map((c) => (c.id === charId ? { ...c, points: (c.points || 0) + 1 } : c));
+
+      // Also increment in localCharacters state
+      setLocalCharacters((prevLocal) =>
+        prevLocal.map((c) => (c.id === charId ? { ...c, points: (c.points || 0) + 1 } : c))
+      );
 
       // Increment local creators totalPoints
       if (char) {
@@ -7044,36 +10507,41 @@ function App() {
         );
       }
 
+      const pointsUrl = `${API_URL}/api/desktop/characters/${charId}/points`;
+      console.log("[POINTS] Sending POST request to:", pointsUrl);
+
       // Process online/offline points dispatch
+      // R2C-6: queue items are bound to the user that earned them.
       const pushToOfflineQueue = (characterId: string, amount: number) => {
+        const ownerId = currentUser?.id ?? null;
+        if (!ownerId) return;
         try {
-          const saved = localStorage.getItem("klie.offlinePointsQueue");
-          const queue: { characterId: string; points: number }[] = saved ? JSON.parse(saved) : [];
-          const idx = queue.findIndex(q => q.characterId === characterId);
+          const saved = userStorage.getItem("klie.offlinePointsQueue");
+          const queue: { userId: string; characterId: string; points: number }[] = saved ? JSON.parse(saved) : [];
+          const idx = queue.findIndex(q => q.userId === ownerId && q.characterId === characterId);
           if (idx >= 0) {
             queue[idx].points += amount;
           } else {
-            queue.push({ characterId, points: amount });
+            queue.push({ userId: ownerId, characterId, points: amount });
           }
-          localStorage.setItem("klie.offlinePointsQueue", JSON.stringify(queue));
+          userStorage.setItem("klie.offlinePointsQueue", JSON.stringify(queue));
+          console.log("[POINTS] Queued offline points:", queue);
         } catch (err) {
-          console.error("Failed to push to offline queue:", err);
+          console.error("[POINTS] Failed to push to offline queue:", err);
         }
       };
 
       if (navigator.onLine) {
-        fetch(`${API_URL}/api/desktop/characters/${charId}/points`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${currentUser?.sessionToken}`,
-          },
-          body: JSON.stringify({ points: 1 }),
-        }).catch((err) => {
-          console.warn("API points push failed, queuing offline:", err);
+        invoke("increment_character_points", { characterId: charId })
+        .then(() => {
+          console.log("[POINTS] Server points incremented successfully via Rust.");
+        })
+        .catch((err) => {
+          console.warn("[POINTS] API points push via Rust failed, queuing offline:", err);
           pushToOfflineQueue(charId, 1);
         });
       } else {
+        console.log("[POINTS] Offline, queuing points.");
         pushToOfflineQueue(charId, 1);
       }
 
@@ -7086,9 +10554,15 @@ function App() {
     const syncOfflinePoints = async () => {
       if (!navigator.onLine || !currentUser) return;
       try {
-        const saved = localStorage.getItem("klie.offlinePointsQueue");
+        const saved = userStorage.getItem("klie.offlinePointsQueue");
         if (!saved) return;
-        const queue: { characterId: string; points: number }[] = JSON.parse(saved);
+        const raw: { userId?: string; characterId: string; points: number }[] = JSON.parse(saved);
+        // R2C-6: drop rows that don't belong to the current user — A's
+        // queued writes must never flush under B's token.
+        const queue = raw.filter((item) => item.userId === currentUser.id);
+        if (queue.length !== raw.length) {
+          userStorage.setItem("klie.offlinePointsQueue", JSON.stringify(queue));
+        }
         if (queue.length === 0) return;
 
         console.log("Syncing offline points queue:", queue);
@@ -7107,7 +10581,7 @@ function App() {
           }
         }
 
-        localStorage.removeItem("klie.offlinePointsQueue");
+        userStorage.removeItem("klie.offlinePointsQueue");
         console.log("Successfully synced all offline points!");
       } catch (err) {
         console.warn("Offline points sync failed (will retry):", err);
@@ -7122,7 +10596,7 @@ function App() {
 
   const [followedCreatorIds, setFollowedCreatorIds] = useState<string[]>(() => {
     try {
-      const saved = localStorage.getItem("klie.followedCreators");
+      const saved = userStorage.getItem("klie.followedCreators");
       return saved ? JSON.parse(saved) : [];
     } catch {
       return [];
@@ -7130,7 +10604,7 @@ function App() {
   });
 
   useEffect(() => {
-    localStorage.setItem("klie.followedCreators", JSON.stringify(followedCreatorIds));
+    userStorage.setItem("klie.followedCreators", JSON.stringify(followedCreatorIds));
   }, [followedCreatorIds]);
 
   const [activeCreatorProfile, setActiveCreatorProfile] = useState<Creator | null>(null);
@@ -7186,50 +10660,12 @@ function App() {
     avatarUrl?: string;
   } | null>(null);
 
-  // Combined creators list containing server creators AND currently signed in user as a creator!
-  const displayCreators = useMemo(() => {
-    const userHandle = currentUser?.displayName.toLowerCase().replace(/\s+/g, "") || "user";
-    const list = creators.map(c => {
-      const isUser = currentUser && (c.id === currentUser.id || c.handle === userHandle);
-      const isUserFollowing = !isUser && followedCreatorIds.includes(c.id || c.handle);
-      return {
-        ...c,
-        followersCount: isUserFollowing ? 1 : 0,
-        followingCount: 0,
-      };
-    });
 
-    if (currentUser) {
-      const exists = list.some(c => c.handle === userHandle || c.id === currentUser.id);
-      const selfFilteredFollowingCount = followedCreatorIds.filter(id => id !== currentUser.id && id !== userHandle).length;
 
-      if (!exists) {
-        list.push({
-          id: currentUser.id,
-          displayName: currentUser.displayName,
-          handle: userHandle,
-          totalPoints: currentUser.totalPoints !== undefined ? currentUser.totalPoints : 0,
-          avatarUrl: currentUser.avatarUrl || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(currentUser.displayName)}`,
-          rank: list.length + 1,
-          bio: "Digital explorer & proud chatbot architect. Welcome to my Klie creator page! 🌌✨",
-          followersCount: 0,
-          followingCount: selfFilteredFollowingCount,
-        });
-      } else {
-        const idx = list.findIndex(c => c.id === currentUser.id || c.handle === userHandle);
-        if (idx >= 0) {
-          list[idx].followersCount = 0;
-          list[idx].followingCount = selfFilteredFollowingCount;
-          if (currentUser.totalPoints !== undefined) {
-            list[idx].totalPoints = currentUser.totalPoints;
-          }
-        }
-      }
-    }
-    return list;
-  }, [creators, currentUser, followedCreatorIds]);
+  const handleFollowCreator = async (idOrHandle: string) => {
+    const isFollowing = followedCreatorIds.includes(idOrHandle);
+    const action = isFollowing ? "unfollow" : "follow";
 
-  const handleFollowCreator = (idOrHandle: string) => {
     setFollowedCreatorIds((prev) => {
       if (prev.includes(idOrHandle)) {
         return prev.filter((item) => item !== idOrHandle);
@@ -7237,6 +10673,24 @@ function App() {
         return [...prev, idOrHandle];
       }
     });
+
+    if (currentUser && currentUser.sessionToken) {
+      try {
+        const response = await fetch(`${API_URL}/api/creators/follow`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${currentUser.sessionToken}`
+          },
+          body: JSON.stringify({ followingId: idOrHandle, action })
+        });
+        if (response.ok) {
+          handleLoadMoreCreators();
+        }
+      } catch (err) {
+        console.warn("Failed to sync follow state:", err);
+      }
+    }
   };
 
   const handleLoadMoreCreators = useCallback(async () => {
@@ -7282,6 +10736,7 @@ function App() {
         });
     } else {
       setIsDbUnlocked(false);
+      profileUnlockedRef.current = false;
     }
   }, [currentUser?.id]);
 
@@ -7317,14 +10772,13 @@ function App() {
     const v = window.localStorage.getItem("klie.protonEnabled");
     return v !== null ? v === "true" : false;
   });
-  const [nsfwMode, setNsfwMode] = useState(() => {
+  const [redLightMode, setRedLightMode] = useState(() => {
     if (typeof window === "undefined") return false;
-    const v = window.localStorage.getItem("klie.nsfwMode");
+    const v = userStorage.getItem("klie.redLightMode");
     return v !== null ? v === "true" : false;
   });
   const [selectedTheme, setSelectedTheme] = useState(() => {
-    if (typeof window === "undefined") return "midnight-glass";
-    return window.localStorage.getItem("klie.selectedTheme") || "midnight-glass";
+    return "oled-black";
   });
   const [selectedAppIcon, setSelectedAppIcon] = useState(() => {
     if (typeof window === "undefined") return "default";
@@ -7340,7 +10794,7 @@ function App() {
   });
   const [dataLog, setDataLog] = useState<DataLogEntry[]>(() => {
     if (typeof window === "undefined") return [];
-    const raw = window.localStorage.getItem("klie.dataLog");
+    const raw = userStorage.getItem("klie.dataLog");
     return raw ? JSON.parse(raw) : [];
   });
   const [vpnConnected, setVpnConnected] = useState(false);
@@ -7392,12 +10846,12 @@ function App() {
   useEffect(() => {
     invoke('set_backup_enabled', { enabled: false }).catch(() => {});
   }, []);
-  useEffect(() => { if (typeof window !== "undefined") window.localStorage.setItem("klie.nsfwMode", String(nsfwMode)); }, [nsfwMode]);
+  useEffect(() => { if (typeof window !== "undefined") userStorage.setItem("klie.redLightMode", String(redLightMode)); }, [redLightMode]);
   useEffect(() => { if (typeof window !== "undefined") window.localStorage.setItem("klie.selectedTheme", selectedTheme); }, [selectedTheme]);
   useEffect(() => { if (typeof window !== "undefined") window.localStorage.setItem("klie.selectedAppIcon", selectedAppIcon); }, [selectedAppIcon]);
   useEffect(() => { if (typeof window !== "undefined") window.localStorage.setItem("klie.textStyle", textStyle); }, [textStyle]);
   useEffect(() => { if (typeof window !== "undefined") window.localStorage.setItem("klie.cursorStyle", cursorStyle); }, [cursorStyle]);
-  useEffect(() => { if (typeof window !== "undefined") window.localStorage.setItem("klie.dataLog", JSON.stringify(dataLog)); }, [dataLog]);
+  useEffect(() => { if (typeof window !== "undefined") userStorage.setItem("klie.dataLog", JSON.stringify(dataLog)); }, [dataLog]);
   useEffect(() => { if (typeof window !== "undefined") window.localStorage.setItem("klie.selectedQuant", selectedQuant); }, [selectedQuant]);
   useEffect(() => { if (typeof window !== "undefined") window.localStorage.setItem("klie.selectedContext", selectedContext); }, [selectedContext]);
 
@@ -7406,6 +10860,83 @@ function App() {
     if (typeof window === "undefined") return;
     document.documentElement.setAttribute("data-theme", selectedTheme);
   }, [selectedTheme]);
+
+  // ── Feedback prompt logic ─────────────────────────────────────────────
+  // Keys: klie.appOpenCount | klie.feedbackSnoozeUntilOpen | klie.feedbackLastSentAt
+  const tryShowFeedbackPrompt = useCallback(() => {
+    const now = Date.now();
+    const lastSentAt = parseInt(localStorage.getItem("klie.feedbackLastSentAt") || "0", 10);
+    if (lastSentAt && now - lastSentAt < 7 * 24 * 60 * 60 * 1000) return;
+    const snoozeUntilOpen = parseInt(localStorage.getItem("klie.feedbackSnoozeUntilOpen") || "0", 10);
+    const openCount = parseInt(localStorage.getItem("klie.appOpenCount") || "0", 10);
+    if (snoozeUntilOpen > 0 && openCount < snoozeUntilOpen) return;
+    if (Math.random() > 0.2) return;
+    setShowFeedbackPrompt(true);
+  }, []);
+
+  const handleUserMessage = useCallback(() => {
+    tryShowFeedbackPrompt();
+    if (!currentUser) return;
+
+    setCurrentUser((prev) => {
+      if (!prev) return null;
+      const nextPoints = (prev.points || 0) + 1;
+      const updated = {
+        ...prev,
+        points: nextPoints,
+        totalPoints: nextPoints,
+      };
+      localStorage.setItem("klie_session_user", JSON.stringify(updated));
+      return updated;
+    });
+
+    if (navigator.onLine) {
+      fetch(`${API_URL}/api/desktop/auth/points`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${currentUser.sessionToken}`,
+        },
+        body: JSON.stringify({ amount: 1 }),
+      })
+      .then(res => res.json())
+      .then(data => {
+        if (data && typeof data.points === "number") {
+          setCurrentUser(prev => {
+            if (!prev) return null;
+            const updated = { ...prev, points: data.points, totalPoints: data.points };
+            localStorage.setItem("klie_session_user", JSON.stringify(updated));
+            return updated;
+          });
+        }
+      })
+      .catch(err => console.error("[POINTS] Failed to sync user points:", err));
+    }
+  }, [currentUser, tryShowFeedbackPrompt]);
+
+  const dismissFeedbackPrompt = useCallback(() => {
+    const openCount = parseInt(localStorage.getItem("klie.appOpenCount") || "0", 10);
+    localStorage.setItem("klie.feedbackSnoozeUntilOpen", String(openCount + 7));
+    setShowFeedbackPrompt(false);
+    setFeedbackRating(0);
+    setFeedbackText("");
+  }, []);
+
+  const submitFeedbackPrompt = useCallback(() => {
+    localStorage.setItem("klie.feedbackLastSentAt", String(Date.now()));
+    localStorage.removeItem("klie.feedbackSnoozeUntilOpen");
+    setShowFeedbackPrompt(false);
+    setFeedbackRating(0);
+    setFeedbackText("");
+  }, []);
+
+  useEffect(() => {
+    const prev = parseInt(localStorage.getItem("klie.appOpenCount") || "0", 10);
+    localStorage.setItem("klie.appOpenCount", String(prev + 1));
+    const t = setTimeout(() => tryShowFeedbackPrompt(), 3000);
+    return () => clearTimeout(t);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const logApiCall = (type: string, endpoint: string, status: string, details: string) => {
     const entry: DataLogEntry = {
@@ -7472,12 +11003,106 @@ function App() {
     const combined = [...characters, ...localCharacters];
     // Remove duplicates by ID
     const seen = new Set();
+    
+    // Load blocked character IDs
+    let blockedIds: string[] = [];
+    try {
+      const saved = localStorage.getItem("klie_blocked_characters");
+      blockedIds = saved ? JSON.parse(saved) : [];
+    } catch {}
+
     return combined.filter(c => {
       if (seen.has(c.id)) return false;
+      if (blockedIds.includes(c.id)) return false;
       seen.add(c.id);
       return true;
     });
   }, [characters, localCharacters]);
+
+  // Combined creators list containing server creators AND creators of all characters in the app!
+  const displayCreators = useMemo(() => {
+    const userHandle = (currentUser?.displayName || "user").toLowerCase().replace(/\s+/g, "");
+    
+    // Start with server creators
+    const baseList = [...creators];
+
+    // Add currentUser first so they have their proper custom avatar
+    if (currentUser) {
+      const exists = baseList.some(c => c.handle === userHandle || c.id === currentUser.id);
+      const selfFilteredFollowingCount = followedCreatorIds.filter(id => id !== currentUser.id && id !== userHandle).length;
+
+      if (!exists) {
+        baseList.push({
+          id: currentUser.id,
+          displayName: currentUser.displayName || "User",
+          handle: userHandle,
+          totalPoints: currentUser.totalPoints !== undefined ? currentUser.totalPoints : 0,
+          avatarUrl: currentUser.avatarUrl || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(currentUser.displayName || "User")}`,
+          rank: baseList.length + 1,
+          bio: (currentUser as any).bio || "",
+          followersCount: 0,
+          followingCount: selfFilteredFollowingCount,
+        });
+      } else {
+        const idx = baseList.findIndex(c => c.id === currentUser.id || c.handle === userHandle);
+        if (idx >= 0) {
+          baseList[idx].followersCount = 0;
+          baseList[idx].followingCount = selfFilteredFollowingCount;
+          baseList[idx].bio = (currentUser as any).bio || baseList[idx].bio || "";
+          if (currentUser.avatarUrl) {
+            baseList[idx].avatarUrl = currentUser.avatarUrl;
+          }
+          if (currentUser.totalPoints !== undefined) {
+            baseList[idx].totalPoints = currentUser.totalPoints;
+          }
+        }
+      }
+    }
+
+    // Add creators from allCharacters if they don't exist yet
+    allCharacters.forEach((char) => {
+      const creatorName = char.creatorName || "Unknown Creator";
+      if (creatorName === "Offline Cached" || creatorName === "Unknown") return;
+      const creatorId = char.creatorId || char.ownerId || creatorName.toLowerCase().replace(/\s+/g, "");
+      
+      const matchIdx = baseList.findIndex(c => c.id === creatorId || (c.displayName || "").toLowerCase() === creatorName.toLowerCase() || c.handle === creatorId);
+      if (matchIdx === -1) {
+        baseList.push({
+          id: creatorId,
+          displayName: creatorName,
+          handle: creatorName.toLowerCase().replace(/\s+/g, ""),
+          totalPoints: char.points || 0,
+          avatarUrl: `https://ui-avatars.com/api/?name=${encodeURIComponent(creatorName)}&background=random`,
+          rank: baseList.length + 1,
+          isLocalOnly: true
+        });
+      } else {
+        // Sum up character points for local creators to ensure correct loading
+        if (baseList[matchIdx].isLocalOnly && char.points > 0) {
+          baseList[matchIdx].totalPoints += char.points;
+        }
+      }
+    });
+
+    const list = baseList.map(c => {
+      const isUser = currentUser && (c.id === currentUser.id || c.handle === userHandle);
+      const isUserFollowing = !isUser && followedCreatorIds.includes(c.id || c.handle);
+      const baseFollowers = c.followersCount !== undefined ? c.followersCount : 0;
+      const followersCount = isUser ? 0 : (isUserFollowing ? Math.max(baseFollowers, 1) : baseFollowers);
+      return {
+        ...c,
+        followersCount,
+        followingCount: isUser ? (c.followingCount || 0) : (c.followingCount !== undefined ? c.followingCount : 0),
+      };
+    });
+
+    // Sort all creators by totalPoints desc and assign rank
+    list.sort((a, b) => b.totalPoints - a.totalPoints);
+    return list.map((c, index) => ({
+      ...c,
+      rank: index + 1,
+    }));
+  }, [creators, allCharacters, currentUser, followedCreatorIds]);
 
   const previewCharacter = useMemo(() => {
     if (!previewCharacterId) return null;
@@ -7609,23 +11234,30 @@ function App() {
 
   // Check version on startup — force upgrade if server says DEPRECATED
   useEffect(() => {
-    const CURRENT_VERSION = "1.1.0";
+    const CURRENT_VERSION = "1.1.1";
     async function checkVersionOnStartup() {
       try {
         let p = "macos";
-        if (navigator.userAgent.indexOf("Win") !== -1) p = "windows";
-        else if (navigator.userAgent.indexOf("Linux") !== -1) p = "linux";
-        else if (navigator.userAgent.indexOf("Android") !== -1) p = "android";
+        try {
+          p = await invoke("get_platform_name");
+        } catch (e) {
+          if (navigator.userAgent.indexOf("Win") !== -1) p = "windows";
+          else if (navigator.userAgent.indexOf("Linux") !== -1) p = "linux";
+          else if (navigator.userAgent.indexOf("Android") !== -1) p = "android";
+        }
         const res = await fetch(`${API_URL}/api/desktop/check-version?v=${CURRENT_VERSION}&p=${p}`);
         if (!res.ok) return;
         const data = await res.json();
-        // Disable force upgrade overlay to prevent false security violations
-        // if (data && data.forceUpgrade === true) {
-        //   setForceUpgrade(true);
-        //   setForceUpgradeUrl(data.updateUrl || "https://revtechcompany.com/download");
-        //   setForceUpgradeLatest(data.latestVersion || "");
-        //   setForceUpgradeNotes(data.message || "");
-        // }
+        if (data && (data.forceUpgrade === true || data.status === "DEPRECATED")) {
+          setForceUpgrade(true);
+          if (p === "android") {
+            setForceUpgradeUrl("https://play.google.com/store/apps/details?id=com.revtechcompany.klie");
+          } else {
+            setForceUpgradeUrl(data.updateUrl || `${API_URL}/download`);
+          }
+          setForceUpgradeLatest(data.latestVersion || "");
+          setForceUpgradeNotes(data.message || "");
+        }
       } catch (err) {
         console.warn("Version check failed (network?):", err);
       }
@@ -7703,13 +11335,30 @@ function App() {
           setIsOffline(true);
         }
 
-        if (integrity.status === "OK") {
+        if (integrity.status === "DEPRECATED" || integrity.status === "REVOKED") {
+          setForceUpgrade(true);
+          let p = "macos";
+          if (navigator.userAgent.indexOf("Android") !== -1) {
+            p = "android";
+          } else if (navigator.userAgent.indexOf("Win") !== -1) {
+            p = "windows";
+          } else if (navigator.userAgent.indexOf("Linux") !== -1) {
+            p = "linux";
+          }
+          if (p === "android") {
+            setForceUpgradeUrl("https://play.google.com/store/apps/details?id=com.revtechcompany.klie");
+          } else {
+            setForceUpgradeUrl(integrity.updateUrl || `${API_URL}/download`);
+          }
+          setForceUpgradeLatest(integrity.latestVersion || "");
+          setForceUpgradeNotes(integrity.message || "This version is deprecated. Please update.");
+        } else if (integrity.status === "OK") {
           // Continue normal init if OK
           logApiCall("Security", "/v1/check-version", "OK", integrity.isOffline ? "Secure offline mode verified." : "App integrity verified.");
         }
       } catch (err) {
         console.error("Integrity check failed:", err);
-        setIntegrityStatus("OK");
+        setIntegrityStatus("REVOKED");
         setIntegrityMessage(String(err));
       }
     }
@@ -7729,12 +11378,12 @@ function App() {
       if (!isDbUnlocked || isOffline || !currentUser || !currentUser.sessionToken) return;
       
       const now = Date.now();
-      const lastSyncStr = localStorage.getItem("klie.lastProfileSync");
+      const lastSyncStr = userStorage.getItem("klie.lastProfileSync");
       const lastSync = lastSyncStr ? parseInt(lastSyncStr, 10) : 0;
       
-      // Skip network check if synced within last 7 days
-      if (now - lastSync < 7 * 24 * 60 * 60 * 1000) {
-        console.log("Profile sync skipped: cached for 7 days.");
+      // Skip network check if synced within last 0 seconds (always sync in real time on reload/launch)
+      if (now - lastSync < 0) {
+        console.log("Profile sync skipped.");
         return;
       }
 
@@ -7753,6 +11402,8 @@ function App() {
               currentUser.displayName !== meData.user.displayName ||
               currentUser.avatarUrl !== meData.user.avatarUrl ||
               currentUser.totalPoints !== (meData.user.totalPoints ?? 0) ||
+              currentUser.redLightEnabled !== meData.user.nsfwEnabled ||
+              currentUser.promoCode !== meData.user.promoCode ||
               JSON.stringify(currentUser.capabilities) !== JSON.stringify(meData.user.capabilities);
 
             if (hasChanges) {
@@ -7764,11 +11415,14 @@ function App() {
                 displayName: meData.user.displayName,
                 avatarUrl: meData.user.avatarUrl,
                 totalPoints: meData.user.totalPoints ?? 0,
+                redLightEnabled: meData.user.nsfwEnabled,
+                promoCode: meData.user.promoCode,
               };
               console.log("Refreshed user subscription from server:", updatedUser);
               setCurrentUser(updatedUser);
+              localStorage.setItem("klie.session", JSON.stringify(updatedUser));
             }
-            localStorage.setItem("klie.lastProfileSync", String(now));
+            userStorage.setItem("klie.lastProfileSync", String(now));
           }
         }
       } catch (meErr) {
@@ -7797,7 +11451,7 @@ function App() {
             })
             .filter(c => !c.id.includes("_conv-"));
           setCharacters(mapped);
-          setLocalCharacters(mapped.filter(c => c.isDownloaded === true));
+          setLocalCharacters(mapped.filter(c => c.isDownloaded === true || c.isPrivate === true));
           return;
         }
 
@@ -7807,13 +11461,13 @@ function App() {
           localMapped = localList
             .map(lc => mapLocalCharToCamel(lc))
             .filter(c => !c.id.includes("_conv-"));
-          setLocalCharacters(localMapped.filter(c => c.isDownloaded === true));
+          setLocalCharacters(localMapped.filter(c => c.isDownloaded === true || c.isPrivate === true));
         } catch (e) {
           console.warn("Failed to load local characters on startup:", e);
         }
 
         // Apply cached bootstrap instantly
-        const cachedBootStr = localStorage.getItem("klie.cachedBootstrap");
+        const cachedBootStr = userStorage.getItem("klie.cachedBootstrap");
         let cachedData: any = null;
         if (cachedBootStr) {
           try {
@@ -7844,23 +11498,27 @@ function App() {
 
         // Network call ONLY if 24 hours passed or no cache exists
         const now = Date.now();
-        const lastBootStr = localStorage.getItem("klie.lastBootstrapSync");
+        const lastBootStr = userStorage.getItem("klie.lastBootstrapSync");
         const lastBootSync = lastBootStr ? parseInt(lastBootStr, 10) : 0;
 
-        if (import.meta.env.DEV) {
-          console.log("Dev mode: bypassing 24h bootstrap cache check.");
-        } else if (now - lastBootSync < 24 * 60 * 60 * 1000 && cachedData) {
-          console.log("Bootstrap sync skipped: cached for 24 hours.");
-          return;
-        }
+        // Fetch bootstrap fresh every time on load/launch for real-time updates without cache blocks
 
-        const bootRes = await fetch(`${API_URL}/api/v1/bootstrap?sfw=${isSafe}&_cb=${now}`);
+        const bootRes = await fetch(
+          `${API_URL}/api/v1/bootstrap?sfw=${isSafe}&_cb=${now}`,
+          {
+            cache: "no-store",
+            ...(currentUser?.sessionToken
+              ? { headers: { Authorization: `Bearer ${currentUser.sessionToken}` } }
+              : {})
+          }
+        );
         if (bootRes.ok) {
           const data = await bootRes.json();
           if (data && data.characters && Array.isArray(data.characters.characters)) {
             // Cache network response for subsequent startups
-            localStorage.setItem("klie.cachedBootstrap", JSON.stringify(data));
-            localStorage.setItem("klie.lastBootstrapSync", String(now));
+            userStorage.setItem("klie.cachedBootstrap", JSON.stringify(data));
+            userStorage.setItem("klie.lastBootstrapSync", String(now));
+            userStorage.setItem("klie.cachedBootstrapRedLight", `${currentUser?.redLightEnabled ? "1" : "0"}_${isSafe ? "sfw" : "nsfw"}`);
 
             setCharacters((prev: Character[]) => {
               const finalMap = new Map<string, Character>();
@@ -7895,15 +11553,7 @@ function App() {
             });
           }
           if (data && Array.isArray(data.creators)) {
-            const filtered = data.creators.filter((c: any) =>
-              c.displayName &&
-              c.displayName !== "Anonymous" &&
-              c.displayName.trim() !== "" &&
-              c.handle &&
-              c.handle !== "user" &&
-              c.handle.trim() !== ""
-            );
-            setCreators(filtered);
+            setCreators(data.creators);
           }
         }
       } catch (err) {
@@ -7911,10 +11561,43 @@ function App() {
       }
     }
     load();
-  }, [isDbUnlocked, isSafe, isOffline]);
+  }, [isDbUnlocked, isSafe, isOffline, currentUser, currentUser?.redLightEnabled]);
 
   const navigate = useNavigate();
   const location = useLocation();
+
+  const handleDeleteChatGlobal = async (convId: string) => {
+    if (!navigator.onLine) {
+      alert("Please delete the chat when you are online to ensure it is removed from the cloud as well.");
+      return;
+    }
+    try {
+      const conv = conversations.find(c => c.id === convId);
+      if (!conv) return;
+
+      try {
+        const masterId = conv.characterId.includes('_conv-') ? conv.characterId.split('_conv-')[0] : conv.characterId;
+        await fetch(`${API_URL}/api/desktop/chat/${masterId}/messages?conversationId=${convId}`, {
+          method: "DELETE",
+          headers: {
+            "Authorization": `Bearer ${currentUser?.sessionToken}`,
+          },
+        });
+      } catch (cloudDelErr) {
+        console.warn("Failed to delete cloud messages, continuing locally:", cloudDelErr);
+      }
+
+      await invoke("delete_chat_data", { characterId: conv.characterId, conversationId: convId });
+      setConversations(prev => prev.filter(c => c.id !== convId));
+      
+      const activeId = location.pathname.match(/\/chat\/([^/]+)/)?.[1];
+      if (activeId === convId) {
+        navigate("/chat");
+      }
+    } catch (err) {
+      console.warn("Failed to delete chat data globally:", err);
+    }
+  };
 
   const handlePasswordLogin = async (email: string, password: string) => {
     const normalizedEmail = email.trim().toLowerCase();
@@ -7927,13 +11610,18 @@ function App() {
     try {
       const res = await fetch(`${API_URL}/api/desktop/auth/login`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Klie-Desktop-Key": DESKTOP_KEY },
         body: JSON.stringify({ email: normalizedEmail, password }),
       });
 
       const data = await res.json();
 
       if (!res.ok) {
+        if (data.requiresVerification) {
+          setPendingVerificationEmail(normalizedEmail);
+          setAuthError("");
+          return;
+        }
         setAuthError(data.error || "Invalid email or password.");
         return;
       }
@@ -7944,6 +11632,7 @@ function App() {
       }
 
       setAuthError("");
+      setPendingVerificationEmail(null);
       const sessionUser = {
         id: data.user.id,
         email: data.user.email,
@@ -7954,6 +11643,7 @@ function App() {
         role: "user" as const,
         provider: "password" as const,
         sessionToken: data.sessionToken,
+        promoCode: data.user.promoCode,
       };
       setCurrentUser(sessionUser);
 
@@ -7975,7 +11665,7 @@ function App() {
         if (licRes.ok) {
           const licData = await licRes.json();
           if (licData.success && licData.token) {
-            localStorage.setItem("klie.offlineLicenseJWT", licData.token);
+            userStorage.setItem("klie.offlineLicenseJWT", licData.token);
             console.log("Licenza offline JWT RS256 salvata con successo!");
           }
         }
@@ -7990,7 +11680,7 @@ function App() {
     }
   };
 
-  const handleSignUp = async (email: string, password: string) => {
+  const handleSignUp = async (email: string, password: string, referredBy?: string) => {
     const normalizedEmail = email.trim().toLowerCase();
 
     if (!normalizedEmail || !password.trim()) {
@@ -8001,14 +11691,19 @@ function App() {
     try {
       const res = await fetch(`${API_URL}/api/desktop/auth/signup`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: normalizedEmail, password }),
+        headers: { "Content-Type": "application/json", "X-Klie-Desktop-Key": DESKTOP_KEY },
+        body: JSON.stringify({ email: normalizedEmail, password, referredBy }),
       });
 
       const data = await res.json();
 
       if (!res.ok) {
         setAuthError(data.error || "Unable to create account.");
+        return;
+      }
+
+      if (data.requiresVerification) {
+        setAuthError("Account created — check your email to verify, then log in.");
         return;
       }
 
@@ -8023,11 +11718,152 @@ function App() {
         role: "user",
         provider: "password",
         sessionToken: data.sessionToken,
+        promoCode: data.user.promoCode,
       });
       navigate("/");
     } catch (err) {
       console.error("Sign up failed:", err);
       setAuthError("Unable to connect to revtechcompany.com. Please try again.");
+    }
+  };
+
+  const handleResendVerification = async (email: string) => {
+    try {
+      const form = new FormData();
+      form.append("email", email);
+      form.append("website", "");
+      const res = await fetch(`${API_URL}/api/auth/resend-verification`, {
+        method: "POST",
+        body: form,
+      });
+      if (res.ok) {
+        setAuthError("Verification email resent — check your inbox (and spam).");
+      } else {
+        setAuthError("Failed to resend. Try again in a few minutes.");
+      }
+    } catch {
+      setAuthError("Unable to resend verification email.");
+    }
+  };
+
+  const handleLinkWithCode = async (code: string) => {
+    const c = code.trim().toUpperCase();
+    if (!c) {
+      setLinkCodeError("Enter a code");
+      return;
+    }
+    setLinkCodeError("");
+    try {
+      const res = await fetch(`${API_URL}/api/desktop/link-code?code=${encodeURIComponent(c)}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Invalid code");
+      const sessionUser = {
+        id: data.user.id,
+        email: data.user.email,
+        displayName: data.user.displayName,
+        avatarUrl: data.user.avatarUrl,
+        subscriptionPlan: data.user.subscriptionPlan || "FREE",
+        subscriptionStatus: data.user.subscriptionStatus || "ACTIVE",
+        role: "user" as const,
+        provider: "password" as const,
+        sessionToken: data.token,
+        promoCode: data.user.promoCode,
+      };
+      setCurrentUser(sessionUser as any);
+      setAuthError("");
+      setPendingVerificationEmail(null);
+      setLinkCode("");
+      // also store license like normal login
+      try {
+        let hardwareId = "fallback-hw-id";
+        try {
+          const integrity: any = await invoke("check_app_integrity");
+          if (integrity && integrity.hardwareId) hardwareId = integrity.hardwareId;
+        } catch {}
+        const licRes = await fetch(`${API_URL}/api/license/verify`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: data.user.email, hardwareId }),
+        });
+        if (licRes.ok) {
+          const licData = await licRes.json();
+          if (licData.success && licData.token) userStorage.setItem("klie.offlineLicenseJWT", licData.token);
+        }
+      } catch {}
+      navigate("/");
+    } catch (e) {
+      setLinkCodeError(e instanceof Error ? e.message : "Invalid code");
+    }
+  };
+
+  const handleSocialLogin = async (provider: "google" | "discord" | "github") => {
+    try {
+      const res = await fetch(`${API_URL}/api/auth/sign-in/social`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          provider,
+          callbackURL: `${API_URL}/auth/desktop-success?provider=${provider}`,
+          errorCallbackURL: `${API_URL}/auth/error`,
+        }),
+      });
+      const data = await res.json();
+      if (!data.url) {
+        setAuthError("Failed to start social login.");
+        return;
+      }
+      try {
+        const label = `oauth-${provider}-${Date.now()}`;
+        const oauthWin = new WebviewWindow(label, {
+          url: data.url,
+          title: `Sign in with ${provider}`,
+          width: 520,
+          height: 700,
+          center: true,
+        });
+        let closed = false;
+        oauthWin.once("tauri://close-requested", () => { closed = true; });
+        const start = Date.now();
+        const poll = setInterval(async () => {
+          if (closed || Date.now() - start > 120000) {
+            clearInterval(poll);
+            try { await oauthWin.close(); } catch {}
+            return;
+          }
+          try {
+            const sRes = await fetch(`${API_URL}/api/auth/get-session`, { credentials: "include" });
+            if (!sRes.ok) return;
+            const sData = await sRes.json();
+            const u = sData?.user || sData;
+            if (!u || !u.id) return;
+            clearInterval(poll);
+            try { await oauthWin.close(); } catch {}
+            try {
+              const codeRes = await fetch(`${API_URL}/api/desktop/link-code`, { method: "POST", credentials: "include" });
+              const codeData = await codeRes.json();
+              if (codeRes.ok && codeData.code) {
+                await handleLinkWithCode(codeData.code);
+                return;
+              }
+            } catch {}
+            const tokenRes = await fetch(`${API_URL}/api/desktop/link-code`, { method: "POST", credentials: "include" });
+            if (tokenRes.ok) {
+              const td = await tokenRes.json();
+              if (td.code) await handleLinkWithCode(td.code);
+            }
+          } catch {}
+        }, 1500);
+        oauthWin.listen("tauri://destroyed", () => {
+          closed = true;
+          clearInterval(poll);
+        });
+      } catch {
+        openUrl(data.url);
+        setAuthError("Complete sign-in in your browser, then paste the code from /auth/desktop-success below.");
+      }
+    } catch {
+      setAuthError("Unable to start social login.");
     }
   };
 
@@ -8048,7 +11884,9 @@ function App() {
     setAuthError("");
     setConversations([]);
     setCharacters(fallbackCharacters);
-    localStorage.removeItem("klie.conversations");
+    // R2C-6: wipe the user's scoped cache on logout (shared-device safe).
+    wipeUserStorage();
+    setStorageUserId(null);
     navigate("/login");
   };
 
@@ -8113,6 +11951,7 @@ function App() {
             sex: form.sex,
             isSFW: form.isSFW,
             isWorld: form.isWorld,
+            isPrivate: form.isPrivate,
             personality: form.personality.trim(),
             hairColor: form.hairColor,
             eyeColor: form.eyeColor,
@@ -8129,6 +11968,7 @@ function App() {
         const newChar: Character = {
           ...result.character,
           isWorld: form.isWorld,
+          isPrivate: form.isPrivate,
           creatorId: currentUser.id,
           creatorName: currentUser.displayName,
           points: 0,
@@ -8145,10 +11985,11 @@ function App() {
         };
 
         setCharacters((prev: Character[]) => [newChar, ...prev]);
+        setLocalCharacters((prev: Character[]) => [newChar, ...prev]);
         invoke("cache_character", { character: mapCamelToLocal(newChar) }).catch((e) => console.warn("Failed to cache new character:", e));
         
-        localStorage.removeItem("klie.lastBootstrapSync");
-        localStorage.removeItem("klie.cachedBootstrap");
+        userStorage.removeItem("klie.lastBootstrapSync");
+        userStorage.removeItem("klie.cachedBootstrap");
 
         const convId = `conv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         const newConv: Conversation = { id: convId, characterId: newChar.id };
@@ -8186,28 +12027,40 @@ function App() {
         if (ctx) {
           ctx.drawImage(img, 0, 0, w, h);
           const compressedUrl = canvas.toDataURL("image/jpeg", 0.85);
-          uploadAvatar(compressedUrl, currentUser?.sessionToken || "")
-            .then(pubUrl => doCreate(pubUrl))
-            .catch(err => {
-              alert("Image upload failed: " + err.message);
-            });
+          if (form.isPrivate) {
+            doCreate(compressedUrl);
+          } else {
+            uploadAvatar(compressedUrl, currentUser?.sessionToken || "")
+              .then(pubUrl => doCreate(pubUrl))
+              .catch(err => {
+                alert("Image upload failed: " + err.message);
+              });
+          }
         } else {
-            const reader = new FileReader();
-            reader.onload = () => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            if (form.isPrivate) {
+              doCreate(reader.result as string);
+            } else {
               uploadAvatar(reader.result as string, currentUser?.sessionToken || "")
                 .then(pubUrl => doCreate(pubUrl))
                 .catch(err => alert("Image upload failed: " + err.message));
-            };
-            reader.readAsDataURL(form.image as Blob);
+            }
+          };
+          reader.readAsDataURL(form.image as Blob);
         }
       };
       img.onerror = () => {
         URL.revokeObjectURL(objUrl);
         const reader = new FileReader();
         reader.onload = () => {
-          uploadAvatar(reader.result as string, currentUser?.sessionToken || "")
-            .then(pubUrl => doCreate(pubUrl))
-            .catch(err => alert("Image upload failed: " + err.message));
+          if (form.isPrivate) {
+            doCreate(reader.result as string);
+          } else {
+            uploadAvatar(reader.result as string, currentUser?.sessionToken || "")
+              .then(pubUrl => doCreate(pubUrl))
+              .catch(err => alert("Image upload failed: " + err.message));
+          }
         };
         reader.readAsDataURL(form.image as Blob);
       };
@@ -8222,6 +12075,10 @@ function App() {
     if (!currentUser) return;
     try {
       const deletePromises = ids.map(async (id) => {
+        if (id.startsWith("private-")) {
+          await invoke("delete_downloaded_character", { characterId: id });
+          return;
+        }
         const response = await fetch(`${API_URL}/api/desktop/characters/${id}`, {
           method: "DELETE",
           headers: {
@@ -8237,6 +12094,7 @@ function App() {
       await Promise.all(deletePromises);
 
       setCharacters((prev: Character[]) => prev.filter(c => !ids.includes(c.id)));
+      setLocalCharacters((prev: Character[]) => prev.filter(c => !ids.includes(c.id)));
 
       setConversations((prev: Conversation[]) => {
         return prev.filter(c => !ids.includes(c.characterId));
@@ -8303,7 +12161,9 @@ function App() {
     ? "chat"
     : location.pathname.startsWith("/creators")
       ? "creators"
-      : "home";
+      : location.pathname.startsWith("/settings")
+        ? "settings"
+        : "home";
 
   const handleUpdateCharacter = async (id: string, updates: Partial<Character>) => {
     if (!currentUser) return;
@@ -8314,6 +12174,23 @@ function App() {
       if (!name) {
         alert("Name is required.");
         return;
+      }
+      if (currentUser?.redLightEnabled === false) {
+        const fieldsToCheck = [
+          name,
+          updates.shortDescription ?? existing?.shortDescription ?? "",
+          updates.description ?? existing?.description ?? "",
+          updates.personality ?? existing?.personality ?? "",
+          updates.greeting ?? existing?.greeting ?? "",
+          updates.clothes ?? existing?.clothes ?? "",
+          updates.body ?? existing?.body ?? "",
+          updates.gadgets ?? existing?.gadgets ?? "",
+          updates.sex ?? existing?.sex ?? ""
+        ];
+        if (fieldsToCheck.some(checkRedFunction)) {
+          alert("Contains restricted language. Please enable Red Light mode or remove restricted content.");
+          return;
+        }
       }
       if (name.length > 32) {
         alert("Name must be maximum 32 characters.");
@@ -8381,6 +12258,7 @@ function App() {
           sex: updates.sex,
           isSFW: updates.isSFW,
           isWorld: updates.isWorld,
+          isPrivate: updates.isPrivate,
           personality: updates.personality?.trim(),
           clothes: updates.clothes?.trim(),
           body: updates.body?.trim(),
@@ -8393,6 +12271,7 @@ function App() {
         ...existing,
         ...result.character,
         isWorld: updates.isWorld,
+        isPrivate: updates.isPrivate,
         description: combinedDesc,
         shortDescription: updates.shortDescription?.trim(),
         sex: updates.sex,
@@ -8403,10 +12282,11 @@ function App() {
       };
 
       setCharacters((prev: Character[]) => prev.map(c => c.id === id ? { ...c, ...updatedChar } : c));
+      setLocalCharacters((prev: Character[]) => prev.map(c => c.id === id ? { ...c, ...updatedChar } : c));
       invoke("cache_character", { character: mapCamelToLocal(updatedChar) }).catch((e) => console.warn("Failed to cache updated character:", e));
       
-      localStorage.removeItem("klie.lastBootstrapSync");
-      localStorage.removeItem("klie.cachedBootstrap");
+      userStorage.removeItem("klie.lastBootstrapSync");
+      userStorage.removeItem("klie.cachedBootstrap");
 
       setEditingCharacterId(null);
       alert("Chatbot updated successfully!");
@@ -8421,6 +12301,13 @@ function App() {
     return displayCreators.find(c => c.id === activeCreatorProfile.id || c.handle === activeCreatorProfile.handle) || activeCreatorProfile;
   }, [activeCreatorProfile, displayCreators]);
 
+  useEffect(() => {
+    if (activeCreatorProfile && currentDrawerCreator) {
+      setEditedBio(currentDrawerCreator.bio || "");
+      setIsEditingBio(false);
+    }
+  }, [activeCreatorProfile, currentDrawerCreator]);
+
   if (!currentUser) {
     return (
       <AnimatePresence mode="wait">
@@ -8432,6 +12319,14 @@ function App() {
                 error={authError}
                 onPasswordLogin={handlePasswordLogin}
                 onSignUp={handleSignUp}
+                pendingVerificationEmail={pendingVerificationEmail}
+                onResendVerification={handleResendVerification}
+                onClearVerification={() => { setPendingVerificationEmail(null); setAuthError(""); }}
+                onSocialLogin={handleSocialLogin}
+                linkCode={linkCode}
+                setLinkCode={setLinkCode}
+                linkCodeError={linkCodeError}
+                onLinkWithCode={handleLinkWithCode}
               />
             }
           />
@@ -8455,7 +12350,7 @@ function App() {
               element={
                 <SearchView
                   isSafe={isSafe}
-                  onToggleSafe={setIsSafe}
+                  onToggleSafe={handleToggleSafe}
                   onSelectNav={handleNav}
                   onUpdates={() => goSettings("updates")}
                   onSettings={() => goSettings("settings")}
@@ -8466,6 +12361,9 @@ function App() {
                   creators={displayCreators}
                   onSelectCharacter={setPreviewCharacterId}
                   onSelectCreator={setActiveCreatorProfile}
+                  conversations={conversations}
+                  onDeleteConversation={handleDeleteChatGlobal}
+                  localCharacters={localCharacters}
                 />
               }
             />
@@ -8570,7 +12468,7 @@ function App() {
                             </h3>
                             {previewCharacter.isSFW === false && (
                               <span className="bg-rose-500/20 border border-rose-500/30 text-rose-400 text-[10px] font-black tracking-wider px-2.5 py-1 rounded-full uppercase shadow-md select-none flex-shrink-0">
-                                NSFW
+                                Red Light
                               </span>
                             )}
                           </div>
@@ -8583,9 +12481,9 @@ function App() {
                               </span>
                             )}
 
-                            {previewCharacter.personality && previewCharacter.personality.split(", ").map((trait: string, idx: number) => (
+                            {(Array.isArray(previewCharacter.personality) ? previewCharacter.personality : (typeof previewCharacter.personality === "string" ? previewCharacter.personality.split(", ") : [])).map((trait: string, idx: number) => (
                               <span key={idx} className="bg-white/5 border border-white/10 text-text-high text-[11px] font-semibold px-3 py-1 rounded-full flex items-center gap-1.5">
-                                <span className="text-emerald-400">✦</span> {trait.trim()}
+                                <span className="text-emerald-400">✦</span> {String(trait).trim()}
                               </span>
                             ))}
                           </div>
@@ -8677,6 +12575,28 @@ function App() {
                 <div className="mt-6 border-t border-white/5 pt-4 flex gap-3">
                   <button
                     type="button"
+                    onClick={() => {
+                      const saved = localStorage.getItem("klie_blocked_characters");
+                      let blocked = saved ? JSON.parse(saved) : [];
+                      if (blocked.includes(previewCharacter.id)) {
+                        blocked = blocked.filter((id: string) => id !== previewCharacter.id);
+                        alert("Character unblocked");
+                      } else {
+                        blocked.push(previewCharacter.id);
+                        alert("Character blocked");
+                        closePreview();
+                      }
+                      localStorage.setItem("klie_blocked_characters", JSON.stringify(blocked));
+                      window.location.reload();
+                    }}
+                    className="p-3 rounded-full border border-red-500/20 bg-red-500/5 text-red-400 hover:bg-red-500/10 transition cursor-pointer flex items-center justify-center flex-shrink-0"
+                    title="Block Character"
+                  >
+                    <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5 stroke-current fill-none" viewBox="0 0 24 24" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => setShowPreviewReport(true)}
                     className="p-3 rounded-full border border-rose-500/20 bg-rose-500/5 text-rose-400 hover:bg-rose-500/10 transition cursor-pointer flex items-center justify-center flex-shrink-0"
                     title="Report Character"
@@ -8740,11 +12660,11 @@ function App() {
 
                 {/* Profile Header */}
                 <div className="mt-8 flex flex-col items-center text-center">
-                  <div className="relative p-1 rounded-full bg-gradient-to-tr from-primary-500 via-purple-500 to-amber-500 shadow-lg">
+                  <div className="relative shadow-lg">
                     <img
                       src={currentDrawerCreator.avatarUrl}
                       alt={currentDrawerCreator.displayName}
-                      className="h-24 w-24 rounded-full border-[3px] border-surface-900 object-cover bg-surface-800"
+                      className="h-24 w-24 rounded-full object-cover bg-surface-800"
                     />
                   </div>
 
@@ -8773,7 +12693,7 @@ function App() {
                       <div className="font-display text-base font-extrabold text-text-high">
                         {allCharacters.filter(c => c.creatorId === currentDrawerCreator.id).length}
                       </div>
-                      <div className="text-[10px] font-bold text-text-muted uppercase tracking-wider">Releases</div>
+                      <div className="text-[10px] font-bold text-text-muted uppercase tracking-wider">Characters</div>
                     </div>
                   </div>
 
@@ -8798,9 +12718,71 @@ function App() {
                   </div>
 
                   {/* Bio */}
-                  {currentDrawerCreator.bio && (
-                    <p className="mt-5 text-xs text-text-muted leading-relaxed font-semibold max-w-sm">
-                      {currentDrawerCreator.bio}
+                  {isEditingBio ? (
+                    <div className="mt-5 w-full space-y-2">
+                      <textarea
+                        value={editedBio}
+                        onChange={e => setEditedBio(e.target.value)}
+                        maxLength={45}
+                        className="w-full bg-zinc-950 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-[#FFE202] min-h-[60px]"
+                        placeholder="Tell us about yourself..."
+                      />
+                      <div className="flex gap-2 justify-end">
+                        <button
+                          onClick={() => setIsEditingBio(false)}
+                          className="px-3 py-1.5 rounded-lg bg-white/5 border border-white/10 text-[10px] font-bold text-text-muted hover:text-white transition"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          onClick={async () => {
+                            if (!currentUser?.sessionToken) return;
+                            if (editedBio.trim().length > 45) {
+                              alert("Bio must be maximum 45 characters.");
+                              return;
+                            }
+                            try {
+                              const res = await fetch(`${API_URL}/api/desktop/auth/profile`, {
+                                method: "POST",
+                                headers: {
+                                  "Content-Type": "application/json",
+                                  "Authorization": `Bearer ${currentUser.sessionToken}`,
+                                },
+                                body: JSON.stringify({ bio: editedBio.trim() }),
+                              });
+                              const data = await res.json();
+                              if (!res.ok) throw new Error(data.error || "Failed to update bio.");
+                              const updatedUser = { ...currentUser, bio: data.user.bio };
+                              setCurrentUser(updatedUser as any);
+                              localStorage.setItem("klie_session_user", JSON.stringify(updatedUser));
+                              setCreators(prev => prev.map(c => c.id === currentUser.id ? { ...c, bio: data.user.bio } : c));
+                              setIsEditingBio(false);
+                            } catch (e) {
+                              console.error(e);
+                              alert("Failed to update bio.");
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-[#FFE202] text-black text-[10px] font-bold hover:opacity-90 transition"
+                        >
+                          Save
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <p
+                      onClick={() => {
+                        if (currentDrawerCreator.id === currentUser?.id) {
+                          setIsEditingBio(true);
+                        }
+                      }}
+                      className={`mt-5 text-xs leading-relaxed font-semibold max-w-sm cursor-pointer text-center ${
+                        currentDrawerCreator.id === currentUser?.id ? "hover:text-[#FFE202] group text-text-high" : "text-text-muted"
+                      }`}
+                    >
+                      {currentDrawerCreator.bio || (currentDrawerCreator.id === currentUser?.id ? "Add a bio..." : "")}
+                      {currentDrawerCreator.id === currentUser?.id && (
+                        <span className="ml-1 opacity-0 group-hover:opacity-100 transition-opacity text-[10px] text-[#FFE202]">✎</span>
+                      )}
                     </p>
                   )}
                 </div>
@@ -8808,9 +12790,9 @@ function App() {
                 {/* Releases section */}
                 <div className="mt-8 flex-1 overflow-y-auto no-scrollbar space-y-4">
                   <h4 className="text-[11px] font-bold text-text-subtle uppercase tracking-wider">Chatbots Released</h4>
-                  <div className="grid grid-cols-1 gap-3">
+                  <div className="grid grid-cols-2 gap-3">
                     {allCharacters.filter(c => c.creatorId === currentDrawerCreator.id).length === 0 ? (
-                      <div className="rounded-2xl border border-dashed border-white/5 p-8 text-center text-xs text-text-subtle font-semibold">
+                      <div className="col-span-2 rounded-2xl border border-dashed border-white/5 p-8 text-center text-xs text-text-subtle font-semibold">
                         No chatbots published yet.
                       </div>
                     ) : (
@@ -8823,26 +12805,26 @@ function App() {
                               setActiveCreatorProfile(null);
                               setPreviewCharacterId(char.id);
                             }}
-                            className="group flex items-center justify-between rounded-2xl bg-white/5 border border-white/5 hover:border-white/10 hover:bg-white/10 p-3.5 transition cursor-pointer"
+                            className="group flex flex-col justify-between rounded-2xl bg-white/5 border border-white/5 hover:border-white/10 hover:bg-white/10 p-3 transition cursor-pointer"
                           >
-                            <div className="flex items-center gap-3">
+                            <div className="flex flex-col items-center text-center gap-2">
                               <img
                                 src={char.imageUrl || "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1000&q=80"}
                                 alt={char.name}
-                                className="h-11 w-11 rounded-xl object-cover bg-surface-800"
+                                className="h-16 w-16 rounded-2xl object-cover bg-surface-800"
                               />
-                              <div className="text-left">
-                                <div className="font-display text-sm font-bold text-text-high group-hover:text-primary-400 transition">
-                                  {char.name}
-                                </div>
-                                <div className="text-[11px] font-semibold text-text-muted line-clamp-1 max-w-[220px]">
-                                  {char.description || "No description provided."}
-                                </div>
+                              <div className="font-display text-sm font-black text-text-high group-hover:text-primary-400 transition line-clamp-1">
+                                {char.name}
+                              </div>
+                              <div className="text-[10px] font-semibold text-text-muted line-clamp-2 leading-relaxed">
+                                {char.shortDescription || char.description || "No description provided."}
                               </div>
                             </div>
-                            <span className="rounded-full bg-white/5 border border-white/10 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-text-muted group-hover:text-text-high group-hover:border-white/20 transition">
-                              Chat
-                            </span>
+                            <div className="mt-3 w-full text-center">
+                              <span className="inline-block w-full rounded-xl bg-white/5 border border-white/10 py-1.5 text-[10px] font-bold uppercase tracking-wider text-text-muted group-hover:text-text-high group-hover:bg-white/10 group-hover:border-white/20 transition">
+                                Chat
+                              </span>
+                            </div>
                           </div>
                         ))
                     )}
@@ -8984,8 +12966,11 @@ function App() {
 
   return (
     <LayoutComponent
+      logoSrc={klieLogoWhite}
+      collapsedLogoSrc={appIconWhite}
+      onOpenExternal={openUrl}
       isSafe={isSafe}
-      onToggleSafe={setIsSafe}
+      onToggleSafe={handleToggleSafe}
       activeNav={activeNav}
       onSelectNav={handleNav}
       onSearch={handleSearch}
@@ -8994,6 +12979,7 @@ function App() {
       onUpdates={() => goSettings("updates")}
       onSupport={() => goSettings("support")}
       onLogout={handleLogout}
+      onGoSettings={goSettings}
       profileImageUrl={currentUser.avatarUrl}
       profileAlt={currentUser.displayName}
       subscriptionPlan={currentUser.subscriptionPlan as any}
@@ -9002,6 +12988,13 @@ function App() {
       integrityMessage={integrityMessage}
       updateUrl={updateUrl}
       deviceType={deviceType}
+      conversations={conversations}
+      characters={allCharacters}
+      onSelectConversation={(id) => navigate(`/chat/${id}`)}
+      activeConversationId={location.pathname.match(/\/chat\/([^/]+)/)?.[1]}
+      onOpenLibrary={() => navigate("/chat/library")}
+      localCharacters={localCharacters}
+      onDeleteConversation={handleDeleteChatGlobal}
     >
       <AnimatePresence mode="wait">
         <Routes location={location} key={location.pathname}>
@@ -9020,18 +13013,18 @@ function App() {
               />
             }
           />
-          <Route path="/chat" element={<ChatView characters={allCharacters} currentUser={currentUser} conversations={conversations} setConversations={setConversations} allCharacters={allCharacters} onIncrementPoints={handleIncrementPoints} setCharacters={setCharacters} onSelectCharacter={handleSelectCharacter} localCharacters={localCharacters} setLocalCharacters={setLocalCharacters} onDownloadCharacter={handleDownloadCharacter} onDeleteDownloadedCharacter={handleDeleteDownloadedCharacter} onSelectCreator={setActiveCreatorProfile} creators={displayCreators} />} />
-          <Route path="/chat/archived" element={<ChatView characters={allCharacters} archivedOnly currentUser={currentUser} conversations={conversations} setConversations={setConversations} allCharacters={allCharacters} onIncrementPoints={handleIncrementPoints} setCharacters={setCharacters} onSelectCharacter={handleSelectCharacter} localCharacters={localCharacters} setLocalCharacters={setLocalCharacters} onDownloadCharacter={handleDownloadCharacter} onDeleteDownloadedCharacter={handleDeleteDownloadedCharacter} onSelectCreator={setActiveCreatorProfile} creators={displayCreators} />} />
-          <Route path="/chat/library" element={<ChatView characters={allCharacters} libraryOnly currentUser={currentUser} conversations={conversations} setConversations={setConversations} allCharacters={allCharacters} onIncrementPoints={handleIncrementPoints} setCharacters={setCharacters} onSelectCharacter={handleSelectCharacter} localCharacters={localCharacters} setLocalCharacters={setLocalCharacters} onDownloadCharacter={handleDownloadCharacter} onDeleteDownloadedCharacter={handleDeleteDownloadedCharacter} onSelectCreator={setActiveCreatorProfile} creators={displayCreators} />} />
-          <Route path="/chat/:id" element={<ChatView characters={allCharacters} currentUser={currentUser} conversations={conversations} setConversations={setConversations} allCharacters={allCharacters} onIncrementPoints={handleIncrementPoints} setCharacters={setCharacters} onSelectCharacter={handleSelectCharacter} localCharacters={localCharacters} setLocalCharacters={setLocalCharacters} onDownloadCharacter={handleDownloadCharacter} onDeleteDownloadedCharacter={handleDeleteDownloadedCharacter} onSelectCreator={setActiveCreatorProfile} creators={displayCreators} />} />
+          <Route path="/chat" element={<ChatView characters={allCharacters} currentUser={currentUser} conversations={conversations} setConversations={setConversations} allCharacters={allCharacters} onIncrementPoints={handleIncrementPoints} setCharacters={setCharacters} onSelectCharacter={handleSelectCharacter} localCharacters={localCharacters} setLocalCharacters={setLocalCharacters} onDownloadCharacter={handleDownloadCharacter} onDeleteDownloadedCharacter={handleDeleteDownloadedCharacter} onSelectCreator={setActiveCreatorProfile} creators={displayCreators} onUserMessage={handleUserMessage} />} />
+          <Route path="/chat/archived" element={<ChatView characters={allCharacters} archivedOnly currentUser={currentUser} conversations={conversations} setConversations={setConversations} allCharacters={allCharacters} onIncrementPoints={handleIncrementPoints} setCharacters={setCharacters} onSelectCharacter={handleSelectCharacter} localCharacters={localCharacters} setLocalCharacters={setLocalCharacters} onDownloadCharacter={handleDownloadCharacter} onDeleteDownloadedCharacter={handleDeleteDownloadedCharacter} onSelectCreator={setActiveCreatorProfile} creators={displayCreators} onUserMessage={handleUserMessage} />} />
+          <Route path="/chat/library" element={<ChatView characters={allCharacters} libraryOnly currentUser={currentUser} conversations={conversations} setConversations={setConversations} allCharacters={allCharacters} onIncrementPoints={handleIncrementPoints} setCharacters={setCharacters} onSelectCharacter={handleSelectCharacter} localCharacters={localCharacters} setLocalCharacters={setLocalCharacters} onDownloadCharacter={handleDownloadCharacter} onDeleteDownloadedCharacter={handleDeleteDownloadedCharacter} onSelectCreator={setActiveCreatorProfile} creators={displayCreators} onUserMessage={handleUserMessage} />} />
+          <Route path="/chat/:id" element={<ChatView characters={allCharacters} currentUser={currentUser} conversations={conversations} setConversations={setConversations} allCharacters={allCharacters} onIncrementPoints={handleIncrementPoints} setCharacters={setCharacters} onSelectCharacter={handleSelectCharacter} localCharacters={localCharacters} setLocalCharacters={setLocalCharacters} onDownloadCharacter={handleDownloadCharacter} onDeleteDownloadedCharacter={handleDeleteDownloadedCharacter} onSelectCreator={setActiveCreatorProfile} creators={displayCreators} onUserMessage={handleUserMessage} />} />
           <Route
             path="/creators"
             element={
               <CreatorsView
                 creators={displayCreators}
                 currentUser={currentUser}
-                createdCharacters={allCharacters.filter(c => c.creatorId === currentUser?.id)}
-
+                createdCharacters={allCharacters.filter(c => c.creatorId === currentUser?.id || c.isPrivate === true || c.id.startsWith("private-"))}
+                allCharacters={allCharacters}
                 onCreateCharacter={handleCreateCharacter}
                 onOpenCharacter={setPreviewCharacterId}
                 onDeleteCharacter={handleDeleteCharacters}
@@ -9062,8 +13055,8 @@ function App() {
               setProtonEnabled={setProtonEnabled}
               onExportBackup={handleExportBackup}
               onImportBackup={handleImportBackup}
-              nsfwMode={nsfwMode}
-              setNsfwMode={setNsfwMode}
+              redLightMode={redLightMode}
+              setRedLightMode={setRedLightMode}
               selectedTheme={selectedTheme}
               setSelectedTheme={setSelectedTheme}
               selectedAppIcon={selectedAppIcon}
@@ -9084,6 +13077,8 @@ function App() {
               setSelectedContext={setSelectedContext}
               deviceType={deviceType}
               onBackToHome={() => navigate("/")}
+              allCharacters={allCharacters}
+              conversations={conversations}
             />
           } />
         </Routes>
@@ -9118,11 +13113,11 @@ function App() {
 
               {/* Profile Header */}
               <div className="mt-8 flex flex-col items-center text-center">
-                <div className="relative p-1 rounded-full bg-gradient-to-tr from-primary-500 via-purple-500 to-amber-500 shadow-lg">
+                <div className="relative shadow-lg">
                   <img
                     src={currentDrawerCreator.avatarUrl}
                     alt={currentDrawerCreator.displayName}
-                    className="h-24 w-24 rounded-full border-[3px] border-surface-900 object-cover bg-surface-800"
+                    className="h-24 w-24 rounded-full object-cover bg-surface-800"
                   />
                 </div>
 
@@ -9151,7 +13146,7 @@ function App() {
                     <div className="font-display text-base font-extrabold text-text-high">
                       {allCharacters.filter(c => c.creatorId === currentDrawerCreator.id).length}
                     </div>
-                    <div className="text-[10px] font-bold text-text-muted uppercase tracking-wider">Releases</div>
+                    <div className="text-[10px] font-bold text-text-muted uppercase tracking-wider">Characters</div>
                   </div>
                 </div>
 
@@ -9176,9 +13171,71 @@ function App() {
                 </div>
 
                 {/* Bio */}
-                {currentDrawerCreator.bio && (
-                  <p className="mt-5 text-xs text-text-muted leading-relaxed font-semibold max-w-sm">
-                    {currentDrawerCreator.bio}
+                {isEditingBio ? (
+                  <div className="mt-5 w-full space-y-2">
+                    <textarea
+                      value={editedBio}
+                      onChange={e => setEditedBio(e.target.value)}
+                      maxLength={45}
+                      className="w-full bg-zinc-950 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-[#FFE202] min-h-[60px]"
+                      placeholder="Tell us about yourself..."
+                    />
+                    <div className="flex gap-2 justify-end">
+                      <button
+                        onClick={() => setIsEditingBio(false)}
+                        className="px-3 py-1.5 rounded-lg bg-white/5 border border-white/10 text-[10px] font-bold text-text-muted hover:text-white transition"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        onClick={async () => {
+                          if (!currentUser?.sessionToken) return;
+                          if (editedBio.trim().length > 45) {
+                            alert("Bio must be maximum 45 characters.");
+                            return;
+                          }
+                          try {
+                            const res = await fetch(`${API_URL}/api/desktop/auth/profile`, {
+                              method: "POST",
+                              headers: {
+                                  "Content-Type": "application/json",
+                                  "Authorization": `Bearer ${currentUser.sessionToken}`,
+                              },
+                              body: JSON.stringify({ bio: editedBio.trim() }),
+                            });
+                            const data = await res.json();
+                            if (!res.ok) throw new Error(data.error || "Failed to update bio.");
+                            const updatedUser = { ...currentUser, bio: data.user.bio };
+                            setCurrentUser(updatedUser as any);
+                            localStorage.setItem("klie_session_user", JSON.stringify(updatedUser));
+                            setCreators(prev => prev.map(c => c.id === currentUser.id ? { ...c, bio: data.user.bio } : c));
+                            setIsEditingBio(false);
+                          } catch (e) {
+                            console.error(e);
+                            alert("Failed to update bio.");
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#FFE202] text-black text-[10px] font-bold hover:opacity-90 transition"
+                      >
+                        Save
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p
+                    onClick={() => {
+                      if (currentDrawerCreator.id === currentUser?.id) {
+                        setIsEditingBio(true);
+                      }
+                    }}
+                    className={`mt-5 text-xs leading-relaxed font-semibold max-w-sm cursor-pointer text-center ${
+                      currentDrawerCreator.id === currentUser?.id ? "hover:text-[#FFE202] group text-text-high" : "text-text-muted"
+                    }`}
+                  >
+                    {currentDrawerCreator.bio || (currentDrawerCreator.id === currentUser?.id ? "Add a bio..." : "")}
+                    {currentDrawerCreator.id === currentUser?.id && (
+                      <span className="ml-1 opacity-0 group-hover:opacity-100 transition-opacity text-[10px] text-[#FFE202]">✎</span>
+                    )}
                   </p>
                 )}
               </div>
@@ -9186,9 +13243,9 @@ function App() {
               {/* Releases section */}
               <div className="mt-8 flex-1 overflow-y-auto no-scrollbar space-y-4">
                 <h4 className="text-[11px] font-bold text-text-subtle uppercase tracking-wider">Chatbots Released</h4>
-                <div className="grid grid-cols-1 gap-3">
+                <div className="grid grid-cols-2 gap-3">
                   {allCharacters.filter(c => c.creatorId === currentDrawerCreator.id).length === 0 ? (
-                    <div className="rounded-2xl border border-dashed border-white/5 p-8 text-center text-xs text-text-subtle font-semibold">
+                    <div className="col-span-2 rounded-2xl border border-dashed border-white/5 p-8 text-center text-xs text-text-subtle font-semibold">
                       No chatbots published yet.
                     </div>
                   ) : (
@@ -9201,26 +13258,26 @@ function App() {
                             setActiveCreatorProfile(null);
                             setPreviewCharacterId(char.id);
                           }}
-                          className="group flex items-center justify-between rounded-2xl bg-white/5 border border-white/5 hover:border-white/10 hover:bg-white/10 p-3.5 transition cursor-pointer"
+                          className="group flex flex-col justify-between rounded-2xl bg-white/5 border border-white/5 hover:border-white/10 hover:bg-white/10 p-3 transition cursor-pointer"
                         >
-                          <div className="flex items-center gap-3">
+                          <div className="flex flex-col items-center text-center gap-2">
                             <img
                               src={char.imageUrl || "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=1000&q=80"}
                               alt={char.name}
-                              className="h-11 w-11 rounded-xl object-cover bg-surface-800"
+                              className="h-16 w-16 rounded-2xl object-cover bg-surface-800"
                             />
-                            <div className="text-left">
-                              <div className="font-display text-sm font-bold text-text-high group-hover:text-primary-400 transition">
-                                {char.name}
-                              </div>
-                              <div className="text-[11px] font-semibold text-text-muted line-clamp-1 max-w-[220px]">
-                                {char.description || "No description provided."}
-                              </div>
+                            <div className="font-display text-sm font-black text-text-high group-hover:text-primary-400 transition line-clamp-1">
+                              {char.name}
+                            </div>
+                            <div className="text-[10px] font-semibold text-text-muted line-clamp-2 leading-relaxed">
+                              {char.shortDescription || char.description || "No description provided."}
                             </div>
                           </div>
-                          <span className="rounded-full bg-white/5 border border-white/10 px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-text-muted group-hover:text-text-high group-hover:border-white/20 transition">
-                            Chat
-                          </span>
+                          <div className="mt-3 w-full text-center">
+                            <span className="inline-block w-full rounded-xl bg-white/5 border border-white/10 py-1.5 text-[10px] font-bold uppercase tracking-wider text-text-muted group-hover:text-text-high group-hover:bg-white/10 group-hover:border-white/20 transition">
+                              Chat
+                            </span>
+                          </div>
                         </div>
                       ))
                   )}
@@ -9334,7 +13391,7 @@ function App() {
                           </h3>
                           {previewCharacter.isSFW === false && (
                             <span className="bg-rose-500/20 border border-rose-500/30 text-rose-400 text-[10px] font-black tracking-wider px-2.5 py-1 rounded-full uppercase shadow-md select-none flex-shrink-0">
-                              NSFW
+                              Red Light
                             </span>
                           )}
                         </div>
@@ -9347,9 +13404,9 @@ function App() {
                             </span>
                           )}
 
-                          {previewCharacter.personality && previewCharacter.personality.split(", ").map((trait: string, idx: number) => (
+                          {(Array.isArray(previewCharacter.personality) ? previewCharacter.personality : (typeof previewCharacter.personality === "string" ? previewCharacter.personality.split(", ") : [])).map((trait: string, idx: number) => (
                             <span key={idx} className="bg-white/5 border border-white/10 text-text-high text-[11px] font-semibold px-3 py-1 rounded-full flex items-center gap-1.5">
-                              <span className="text-emerald-400">✦</span> {trait.trim()}
+                              <span className="text-emerald-400">✦</span> {String(trait).trim()}
                             </span>
                           ))}
                         </div>
@@ -9435,6 +13492,28 @@ function App() {
               <div className="mt-6 border-t border-white/5 pt-4 flex gap-3">
                 <button
                   type="button"
+                  onClick={() => {
+                    const saved = localStorage.getItem("klie_blocked_characters");
+                    let blocked = saved ? JSON.parse(saved) : [];
+                    if (blocked.includes(previewCharacter.id)) {
+                      blocked = blocked.filter((id: string) => id !== previewCharacter.id);
+                      alert("Character unblocked");
+                    } else {
+                      blocked.push(previewCharacter.id);
+                      alert("Character blocked");
+                      setPreviewCharacterId(null);
+                    }
+                    localStorage.setItem("klie_blocked_characters", JSON.stringify(blocked));
+                    window.location.reload();
+                  }}
+                  className="p-3 rounded-full border border-red-500/20 bg-red-500/5 text-red-400 hover:bg-red-500/10 transition cursor-pointer flex items-center justify-center flex-shrink-0"
+                  title="Block Character"
+                >
+                  <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5 stroke-current fill-none" viewBox="0 0 24 24" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => setShowPreviewReport(true)}
                   className="p-3 rounded-full border border-rose-500/20 bg-rose-500/5 text-rose-400 hover:bg-rose-500/10 transition cursor-pointer flex items-center justify-center flex-shrink-0"
                   title="Report Character"
@@ -9509,15 +13588,99 @@ function App() {
         </AnimatePresence>
       </div>
 
+      {/* ── Feedback Prompt Modal ─────────────────────────────────── */}
+      <AnimatePresence>
+        {showFeedbackPrompt && (
+          <motion.div
+            key="feedback-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[9999] flex items-end justify-center pb-10 px-4"
+            style={{ background: "rgba(0,0,0,0.55)", backdropFilter: "blur(6px)" }}
+          >
+            <motion.div
+              key="feedback-card"
+              initial={{ opacity: 0, y: 60, scale: 0.94 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 40, scale: 0.96 }}
+              transition={{ type: "spring", damping: 22, stiffness: 260 }}
+              className="w-full max-w-sm rounded-3xl border border-white/10 p-6 shadow-2xl"
+              style={{ background: "linear-gradient(135deg, rgba(30,20,50,0.97) 0%, rgba(20,15,40,0.98) 100%)" }}
+            >
+              {/* Header */}
+              <div className="flex items-start justify-between mb-4">
+                <div>
+                  <h3 className="font-display text-base font-black text-text-high leading-tight">Enjoying Klie?</h3>
+                  <p className="text-xs text-text-muted font-semibold mt-0.5">Your feedback helps us grow 🌱</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={dismissFeedbackPrompt}
+                  className="text-text-subtle hover:text-text-high transition text-lg leading-none ml-3 mt-0.5 cursor-pointer"
+                >✕</button>
+              </div>
+
+              {/* Star rating */}
+              <div className="flex gap-2 mb-4 justify-center">
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <button
+                    key={star}
+                    type="button"
+                    onClick={() => setFeedbackRating(star)}
+                    className={`text-3xl transition-transform active:scale-90 cursor-pointer ${star <= feedbackRating ? "text-yellow-400 scale-110" : "text-white/20 hover:text-yellow-400/60"}`}
+                  >
+                    ★
+                  </button>
+                ))}
+              </div>
+
+              {/* Optional text */}
+              {feedbackRating > 0 && (
+                <motion.textarea
+                  initial={{ opacity: 0, height: 0 }}
+                  animate={{ opacity: 1, height: "auto" }}
+                  placeholder="Anything we can improve? (optional)"
+                  value={feedbackText}
+                  onChange={(e) => setFeedbackText(e.target.value)}
+                  rows={3}
+                  className="w-full rounded-xl bg-white/5 border border-white/10 text-xs text-text-high placeholder:text-text-subtle p-3 resize-none focus:outline-none focus:border-primary-500/40 mb-4"
+                />
+              )}
+
+              {/* Actions */}
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={dismissFeedbackPrompt}
+                  className="flex-1 rounded-full py-2.5 text-xs font-bold text-text-muted border border-white/10 hover:border-white/20 hover:text-text-high transition cursor-pointer"
+                >
+                  Later
+                </button>
+                <button
+                  type="button"
+                  disabled={feedbackRating === 0}
+                  onClick={submitFeedbackPrompt}
+                  className="flex-1 rounded-full py-2.5 text-xs font-bold transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  style={{ background: feedbackRating > 0 ? "linear-gradient(135deg,#a855f7,#7c3aed)" : undefined, color: "#fff" }}
+                >
+                  Send ✦
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
     </LayoutComponent>
   );
 }
 
 function WrappedApp() {
   return (
-    <BrowserRouter>
+    <HashRouter>
       <App />
-    </BrowserRouter>
+    </HashRouter>
   );
 }
 

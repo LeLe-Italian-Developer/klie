@@ -1,5 +1,7 @@
 import { importSPKI, jwtVerify } from "jose";
 import { invoke } from "@tauri-apps/api/core";
+// R2C-6: license JWT is user-bound — read scoped-then-legacy, verify sub.
+import { getStorageUserId, scopedKey } from "../lib/user-storage";
 
 export const PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAq1C14de3FPMUiFbMfN7Q
@@ -26,7 +28,10 @@ export interface OfflineLicensePayload {
  */
 export async function verifyOfflineLicenseJWT(): Promise<{ isValid: boolean; payload?: OfflineLicensePayload; error?: string }> {
   try {
-    const token = localStorage.getItem("klie.offlineLicenseJWT");
+    const activeUser = getStorageUserId();
+    const token =
+      localStorage.getItem(scopedKey("klie.offlineLicenseJWT", activeUser)) ??
+      localStorage.getItem("klie.offlineLicenseJWT");
     if (!token) {
       return { isValid: false, error: "Nessun token di licenza offline trovato" };
     }
@@ -40,6 +45,15 @@ export async function verifyOfflineLicenseJWT(): Promise<{ isValid: boolean; pay
     });
 
     const licensePayload = payload as unknown as OfflineLicensePayload;
+
+    // R2C-6: a license minted for A must never validate an active session of B.
+    if (
+      activeUser &&
+      licensePayload.sub &&
+      licensePayload.sub !== activeUser
+    ) {
+      return { isValid: false, error: "License belongs to a different user" };
+    }
 
     // 3. Verifica l'Hardware ID attuale del PC per evitare che la licenza venga copiata su un altro PC
     let currentHardwareId = "fallback-hw-id";

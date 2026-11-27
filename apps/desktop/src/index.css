@@ -1,4 +1,7 @@
 @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "@fontsource-variable/geist";
 
 /* Disable scrolling and hide scrollbars globally */
 html, body, #root {
@@ -28,51 +31,51 @@ html {
    ── Default (Midnight Glass) — Apple Dark Style ──
    ───────────────────────────────────────────────── */
 :root {
-  /* Surfaces — cool-tinted dark, like macOS dark mode */
-  --surface-900: 222 22% 6%;
-  --surface-800: 222 20% 10%;
-  --surface-700: 222 18% 14%;
-  --surface-600: 222 16% 19%;
-  --surface-glass: 222 22% 8%;
+  /* Surfaces — true black with barely-there layers */
+  --surface-900: 0 0% 0%;
+  --surface-800: 220 10% 3%;
+  --surface-700: 220 8% 6%;
+  --surface-600: 220 6% 10%;
+  --surface-glass: 0 0% 0%;
 
-  /* Primary accent — soft luminous silver-blue (like Apple's UI highlights) */
-  --primary-500: 215 60% 78%;
-  --primary-400: 215 65% 68%;
-  --primary-300: 215 70% 58%;
+  /* Primary — electric cyan-white (like OLED glow, LG OLED UI) */
+  --primary-500: 186 90% 72%;
+  --primary-400: 186 85% 62%;
+  --primary-300: 186 80% 52%;
 
-  /* Apple-style system accent (for focus rings, active states) */
-  --accent-500: 211 100% 62%;
-  --accent-400: 211 100% 54%;
+  /* Accent — neon violet for a Vision Pro edge */
+  --accent-500: 280 100% 70%;
+  --accent-400: 280 100% 60%;
 
-  /* Semantic feedback colors */
-  --success: 142 68% 48%;
-  --warning: 38 92% 52%;
-  --danger: 0 78% 58%;
-  --info: 210 90% 60%;
+  /* Semantic */
+  --success: 142 70% 52%;
+  --warning: 38 92% 56%;
+  --danger: 0 80% 62%;
+  --info: 186 90% 60%;
 
-  /* Text hierarchy */
-  --text-high: 210 20% 97%;
-  --text-muted: 215 12% 62%;
-  --text-subtle: 215 10% 46%;
-  --text-disabled: 215 8% 35%;
+  /* Text */
+  --text-high: 186 20% 98%;
+  --text-muted: 220 8% 68%;
+  --text-subtle: 220 6% 52%;
+  --text-disabled: 220 4% 38%;
 
   /* Borders */
   --border-subtle: 0 0% 100%;
-  --border-strong: 215 20% 28%;
+  --border-strong: 220 10% 20%;
 
   /* Overlays */
   --text-on-overlay: 0 0% 100%;
   --card-gradient-from: rgba(0, 0, 0, 0.95);
-  --card-gradient-via: rgba(0, 0, 0, 0.3);
+  --card-gradient-via: rgba(0, 0, 0, 0.2);
   --card-gradient-to: transparent;
-  --creator-gradient-from: rgba(88, 28, 135, 0.9);
+  --creator-gradient-from: rgba(88, 28, 135, 0.95);
   --creator-gradient-via: rgba(0, 0, 0, 0.1);
   --creator-gradient-to: transparent;
-  --ad-gradient-from: rgba(120, 53, 4, 0.8);
+  --ad-gradient-from: rgba(120, 53, 4, 0.85);
   --ad-gradient-via: rgba(0, 0, 0, 0.1);
   --ad-gradient-to: transparent;
-  --overlay-bg: rgba(255, 255, 255, 0.08);
-  --overlay-bg-hover: rgba(255, 255, 255, 0.13);
+  --overlay-bg: rgba(255, 255, 255, 0.06);
+  --overlay-bg-hover: rgba(255, 255, 255, 0.1);
 
   /* Spacing & radius scale (Apple-generous) */
   --radius-xs: 8px;
@@ -123,116 +126,6 @@ html {
   background-color: hsl(var(--surface-900));
   color: hsl(var(--text-high));
   font-family: 'Manrope', system-ui, sans-serif;
-}
-
-/* ─────────────────────────────────────────────
-   ── Light Mode — Apple Light, Warm Cream ──
-   ───────────────────────────────────────────── */
-[data-theme="light"] {
-  /* Surfaces — warm off-white, layered depth */
-  --surface-900: 220 16% 97%;
-  --surface-800: 220 14% 93%;
-  --surface-700: 220 12% 88%;
-  --surface-600: 220 10% 82%;
-  --surface-glass: 0 0% 100%;
-
-  /* Primary — rich indigo (Apple's light mode blue) */
-  --primary-500: 244 76% 60%;
-  --primary-400: 244 74% 68%;
-  --primary-300: 244 70% 76%;
-
-  /* Apple-style system accent */
-  --accent-500: 211 100% 50%;
-  --accent-400: 211 100% 42%;
-
-  /* Semantic */
-  --success: 142 60% 42%;
-  --warning: 38 90% 46%;
-  --danger: 0 72% 52%;
-  --info: 210 85% 52%;
-
-  /* Text */
-  --text-high: 220 20% 9%;
-  --text-muted: 220 12% 40%;
-  --text-subtle: 220 8% 56%;
-  --text-disabled: 220 6% 70%;
-
-  /* Borders */
-  --border-subtle: 0 0% 0%;
-  --border-strong: 220 12% 74%;
-
-  /* Overlays */
-  --text-on-overlay: 220 20% 9%;
-  --card-gradient-from: rgba(255, 255, 255, 0.95);
-  --card-gradient-via: rgba(255, 255, 255, 0.35);
-  --card-gradient-to: transparent;
-  --creator-gradient-from: rgba(243, 232, 255, 0.95);
-  --creator-gradient-via: rgba(243, 232, 255, 0.4);
-  --creator-gradient-to: transparent;
-  --ad-gradient-from: rgba(254, 243, 199, 0.95);
-  --ad-gradient-via: rgba(254, 243, 199, 0.4);
-  --ad-gradient-to: transparent;
-  --overlay-bg: rgba(0, 0, 0, 0.04);
-  --overlay-bg-hover: rgba(0, 0, 0, 0.08);
-
-  color-scheme: light;
-  background-color: hsl(var(--surface-900));
-  color: hsl(var(--text-high));
-}
-
-/* ─────────────────────────────────────────────────────────
-   ── OLED Pure Black — Apple Vision Pro / OLED Aesthetic ──
-   ───────────────────────────────────────────────────────── */
-[data-theme="oled-black"] {
-  /* Surfaces — true black with barely-there layers */
-  --surface-900: 0 0% 0%;
-  --surface-800: 220 10% 3%;
-  --surface-700: 220 8% 6%;
-  --surface-600: 220 6% 10%;
-  --surface-glass: 0 0% 0%;
-
-  /* Primary — electric cyan-white (like OLED glow, LG OLED UI) */
-  --primary-500: 186 90% 72%;
-  --primary-400: 186 85% 62%;
-  --primary-300: 186 80% 52%;
-
-  /* Accent — neon violet for a Vision Pro edge */
-  --accent-500: 280 100% 70%;
-  --accent-400: 280 100% 60%;
-
-  /* Semantic */
-  --success: 142 70% 52%;
-  --warning: 38 92% 56%;
-  --danger: 0 80% 62%;
-  --info: 186 90% 60%;
-
-  /* Text */
-  --text-high: 186 20% 98%;
-  --text-muted: 220 8% 68%;
-  --text-subtle: 220 6% 52%;
-  --text-disabled: 220 4% 38%;
-
-  /* Borders */
-  --border-subtle: 0 0% 100%;
-  --border-strong: 220 10% 20%;
-
-  /* Overlays */
-  --text-on-overlay: 0 0% 100%;
-  --card-gradient-from: rgba(0, 0, 0, 0.95);
-  --card-gradient-via: rgba(0, 0, 0, 0.2);
-  --card-gradient-to: transparent;
-  --creator-gradient-from: rgba(88, 28, 135, 0.95);
-  --creator-gradient-via: rgba(0, 0, 0, 0.1);
-  --creator-gradient-to: transparent;
-  --ad-gradient-from: rgba(120, 53, 4, 0.85);
-  --ad-gradient-via: rgba(0, 0, 0, 0.1);
-  --ad-gradient-to: transparent;
-  --overlay-bg: rgba(255, 255, 255, 0.06);
-  --overlay-bg-hover: rgba(255, 255, 255, 0.1);
-
-  color-scheme: dark;
-  background-color: hsl(var(--surface-900));
-  color: hsl(var(--text-high));
 }
 
 body {
@@ -799,4 +692,87 @@ body {
 
 .dark {
   --destructive-foreground: oklch(1 0 0);
+}
+
+@layer base {
+  .theme {
+    --font-heading: var(--font-sans);
+    --font-sans: 'Geist Variable', sans-serif;
+  }
+  :root {
+    --background: oklch(1 0 0);
+    --foreground: oklch(0.145 0 0);
+    --card: oklch(1 0 0);
+    --card-foreground: oklch(0.145 0 0);
+    --popover: oklch(1 0 0);
+    --popover-foreground: oklch(0.145 0 0);
+    --primary: oklch(0.205 0 0);
+    --primary-foreground: oklch(0.985 0 0);
+    --secondary: oklch(0.97 0 0);
+    --secondary-foreground: oklch(0.205 0 0);
+    --muted: oklch(0.97 0 0);
+    --muted-foreground: oklch(0.556 0 0);
+    --accent: oklch(0.97 0 0);
+    --accent-foreground: oklch(0.205 0 0);
+    --destructive: oklch(0.577 0.245 27.325);
+    --border: oklch(0.922 0 0);
+    --input: oklch(0.922 0 0);
+    --ring: oklch(0.708 0 0);
+    --chart-1: oklch(0.87 0 0);
+    --chart-2: oklch(0.556 0 0);
+    --chart-3: oklch(0.439 0 0);
+    --chart-4: oklch(0.371 0 0);
+    --chart-5: oklch(0.269 0 0);
+    --radius: 0.625rem;
+    --sidebar: oklch(0.985 0 0);
+    --sidebar-foreground: oklch(0.145 0 0);
+    --sidebar-primary: oklch(0.205 0 0);
+    --sidebar-primary-foreground: oklch(0.985 0 0);
+    --sidebar-accent: oklch(0.97 0 0);
+    --sidebar-accent-foreground: oklch(0.205 0 0);
+    --sidebar-border: oklch(0.922 0 0);
+    --sidebar-ring: oklch(0.708 0 0);
+  }
+  .dark {
+    --background: oklch(0.145 0 0);
+    --foreground: oklch(0.985 0 0);
+    --card: oklch(0.205 0 0);
+    --card-foreground: oklch(0.985 0 0);
+    --popover: oklch(0.205 0 0);
+    --popover-foreground: oklch(0.985 0 0);
+    --primary: oklch(0.922 0 0);
+    --primary-foreground: oklch(0.205 0 0);
+    --secondary: oklch(0.269 0 0);
+    --secondary-foreground: oklch(0.985 0 0);
+    --muted: oklch(0.269 0 0);
+    --muted-foreground: oklch(0.708 0 0);
+    --accent: oklch(0.269 0 0);
+    --accent-foreground: oklch(0.985 0 0);
+    --destructive: oklch(0.704 0.191 22.216);
+    --border: oklch(1 0 0 / 10%);
+    --input: oklch(1 0 0 / 15%);
+    --ring: oklch(0.556 0 0);
+    --chart-1: oklch(0.87 0 0);
+    --chart-2: oklch(0.556 0 0);
+    --chart-3: oklch(0.439 0 0);
+    --chart-4: oklch(0.371 0 0);
+    --chart-5: oklch(0.269 0 0);
+    --sidebar: oklch(0.205 0 0);
+    --sidebar-foreground: oklch(0.985 0 0);
+    --sidebar-primary: oklch(0.488 0.243 264.376);
+    --sidebar-primary-foreground: oklch(0.985 0 0);
+    --sidebar-accent: oklch(0.269 0 0);
+    --sidebar-accent-foreground: oklch(0.985 0 0);
+    --sidebar-border: oklch(1 0 0 / 10%);
+    --sidebar-ring: oklch(0.556 0 0);
+  }
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+  html {
+    @apply font-sans;
+  }
 }
